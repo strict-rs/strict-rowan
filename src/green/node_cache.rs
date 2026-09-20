@@ -166,10 +166,45 @@ impl NodeCache {
 
 #[cfg(test)]
 mod tests {
-  use strict_test_support::TestFailure;
+  /// Native fixture and assertion failures for this module.
+  #[derive(Debug, thiserror::Error)]
+  enum TestError {
+    /// Native condition assertion or fixture failure.
+    #[error(transparent)]
+    Condition(#[from] ConditionFailure),
+    /// Native green assertion or fixture failure.
+    #[error(transparent)]
+    Green(#[from] ResultFailure<crate::GreenError>),
+    /// Native fingerprint assertion or fixture failure.
+    #[error(transparent)]
+    Fingerprint(#[from] ComparisonFailure<Option<u64>, Option<u64>>),
+    /// Native token assertion or fixture failure.
+    #[error(transparent)]
+    Token(#[from] OptionFailure<GreenToken>),
+    /// Native node assertion or fixture failure.
+    #[error(transparent)]
+    Node(#[from] OptionFailure<GreenNode>),
+    /// Native hash assertion or fixture failure.
+    #[error(transparent)]
+    Hash(#[from] OptionFailure<u64>),
+    /// Native shared token assertion or fixture failure.
+    #[error(transparent)]
+    SharedToken(#[from] PredicateFailure<(GreenToken, GreenToken)>),
+    /// Native shared node assertion or fixture failure.
+    #[error(transparent)]
+    SharedNode(#[from] PredicateFailure<(GreenNode, GreenNode)>),
+  }
+
+  use strict_test_support::ComparisonFailure;
+  use strict_test_support::ConditionFailure;
+  use strict_test_support::OptionFailure;
+  use strict_test_support::PredicateFailure;
+  use strict_test_support::ResultFailure;
   use strict_test_support::ensure;
+  use strict_test_support::ensure_eq;
   use strict_test_support::ensure_ok;
   use strict_test_support::ensure_some;
+  use strict_test_support::ensure_that;
 
   use super::CachedElement;
   use super::CachedNode;
@@ -181,53 +216,62 @@ mod tests {
   use crate::SyntaxKind;
 
   /// Intern one token through the production cache path.
-  fn cached_token(cache: &mut NodeCache, kind: u16, text: &str) -> Result<CachedElement, TestFailure> {
+  fn cached_token(cache: &mut NodeCache, kind: u16, text: &str) -> Result<CachedElement, ResultFailure<crate::GreenError>> {
     ensure_ok(cache.token(SyntaxKind(kind), text), "the cached token must allocate")
   }
 
   /// Extract a cached element's node handle.
-  fn cached_node(element: CachedElement) -> Result<GreenNode, TestFailure> {
+  fn cached_node(element: CachedElement) -> Result<GreenNode, OptionFailure<GreenNode>> {
     ensure_some(element.green.into_node(), "the cache result must be a node")
   }
 
   /// Extract a cached element's token handle.
-  fn cached_token_handle(element: CachedElement) -> Result<GreenToken, TestFailure> {
+  fn cached_token_handle(element: CachedElement) -> Result<GreenToken, OptionFailure<GreenToken>> {
     ensure_some(element.green.into_token(), "the cache result must be a token")
   }
 
   #[test]
-  fn token_cache_reuses_only_exact_kind_and_text() -> Result<(), TestFailure> {
+  fn token_cache_reuses_only_exact_kind_and_text() -> Result<(), TestError> {
     let mut cache = NodeCache::default();
     let first = cached_token(&mut cache, 1, "same")?;
     let matching = cached_token(&mut cache, 1, "same")?;
     let different_kind = cached_token(&mut cache, 2, "same")?;
     let different_text = cached_token(&mut cache, 1, "different")?;
 
-    ensure(first.hash == matching.hash, "matching tokens must retain the same explicit hash")?;
+    ensure_eq(first.hash, matching.hash, "matching tokens must retain the same explicit hash")?;
     let first = cached_token_handle(first)?;
-    ensure(
-      first.ptr_eq(&cached_token_handle(matching)?),
+    ensure_that(
+      (first.to_owned(), cached_token_handle(matching)?),
       "matching tokens must reuse one allocation",
+      |(left, right)| left.ptr_eq(right),
     )?;
-    ensure(
-      !first.ptr_eq(&cached_token_handle(different_kind)?),
+    ensure_that(
+      (first.to_owned(), cached_token_handle(different_kind)?),
       "a different token kind must not reuse the allocation",
+      |(left, right)| !left.ptr_eq(right),
     )?;
-    ensure(
-      !first.ptr_eq(&cached_token_handle(different_text)?),
+    ensure_that(
+      (first.to_owned(), cached_token_handle(different_text)?),
       "different token text must not reuse the allocation",
+      |(left, right)| !left.ptr_eq(right),
     )
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   /// Build and then repeat one node shape with a shared cache.
-  fn repeated_node(cache: &mut NodeCache, kind: u16, children: &[CachedElement]) -> Result<(CachedElement, CachedElement), TestFailure> {
+  fn repeated_node(
+    cache: &mut NodeCache,
+    kind: u16,
+    children: &[CachedElement],
+  ) -> Result<(CachedElement, CachedElement), ResultFailure<crate::GreenError>> {
     let first = ensure_ok(cache.node(SyntaxKind(kind), children), "the first cached node must build")?;
     let second = ensure_ok(cache.node(SyntaxKind(kind), children), "the repeated cached node must build")?;
     Ok((first, second))
   }
 
   #[test]
-  fn cache_interns_zero_through_three_children_and_propagates_uncacheability() -> Result<(), TestFailure> {
+  fn cache_interns_zero_through_three_children_and_propagates_uncacheability() -> Result<(), TestError> {
     let mut cache = NodeCache::default();
     let a = cached_token(&mut cache, 1, "a")?;
     let b = cached_token(&mut cache, 1, "b")?;
@@ -240,20 +284,22 @@ mod tests {
       c.clone(),
     ]] {
       let (first, second) = repeated_node(&mut cache, 3, &children)?;
-      ensure(first.hash.is_some(), "a node at the cache threshold must be cacheable")?;
-      ensure(
-        cached_node(first)?.ptr_eq(&cached_node(second)?),
+      ensure_some(first.hash, "a node at the cache threshold must be cacheable")?;
+      ensure_that(
+        (cached_node(first)?, cached_node(second)?),
         "equal nodes with at most three cacheable children must intern",
+        |(left, right)| left.ptr_eq(right),
       )?;
     }
 
     let four = vec![a.clone(), b, c, d];
     let (large_first, large_second) = repeated_node(&mut cache, 4, &four)?;
-    ensure(large_first.hash.is_none(), "a four-child node must be deliberately uncacheable")?;
+    ensure_eq(large_first.hash, None, "a four-child node must be deliberately uncacheable")?;
     let large_first_node = cached_node(large_first.clone())?;
-    ensure(
-      !large_first_node.ptr_eq(&cached_node(large_second)?),
+    ensure_that(
+      (large_first_node.to_owned(), cached_node(large_second)?),
       "matching four-child nodes must bypass interning",
+      |(left, right)| !left.ptr_eq(right),
     )?;
 
     let uncacheable_child = CachedElement {
@@ -261,27 +307,33 @@ mod tests {
       green: large_first_node.into(),
     };
     let (parent_first, parent_second) = repeated_node(&mut cache, 5, &[uncacheable_child])?;
-    ensure(parent_first.hash.is_none(), "an uncacheable child must make its parent uncacheable")?;
-    ensure(
-      !cached_node(parent_first)?.ptr_eq(&cached_node(parent_second)?),
+    ensure_eq(parent_first.hash, None, "an uncacheable child must make its parent uncacheable")?;
+    ensure_that(
+      (cached_node(parent_first)?, cached_node(parent_second)?),
       "parents of uncacheable children must bypass interning",
+      |(left, right)| !left.ptr_eq(right),
     )
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   #[test]
-  fn explicit_hash_state_distinguishes_zero_from_uncacheable() -> Result<(), TestFailure> {
-    ensure(
-      fold_node_hash(SyntaxKind(7), [Some(0)]).is_some(),
+  fn explicit_hash_state_distinguishes_zero_from_uncacheable() -> Result<(), TestError> {
+    ensure_some(
+      fold_node_hash(SyntaxKind(7), [Some(0)]),
       "a legitimate zero child hash must remain cacheable",
     )?;
-    ensure(
-      fold_node_hash(SyntaxKind(7), [None]).is_none(),
+    ensure_eq(
+      fold_node_hash(SyntaxKind(7), [None]),
+      None,
       "only the explicit None state may propagate uncacheability",
     )
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   #[test]
-  fn node_boundary_matching_requires_kind_arity_and_child_identity() -> Result<(), TestFailure> {
+  fn node_boundary_matching_requires_kind_arity_and_child_identity() -> Result<(), TestError> {
     let mut cache = NodeCache::default();
     let child = cached_token(&mut cache, 1, "child")?;
     let cached_green = cached_node(ensure_ok(
@@ -317,10 +369,12 @@ mod tests {
       !node_matches(&cached, SyntaxKind(2), &[separate_child]),
       "structural token equality without interned child identity must not match a cached parent",
     )
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   #[test]
-  fn table_growth_retains_cached_allocations() -> Result<(), TestFailure> {
+  fn table_growth_retains_cached_allocations() -> Result<(), TestError> {
     let mut cache = NodeCache::default();
     let original = cached_token_handle(cached_token(&mut cache, 1, "stable")?)?;
     for index in 0..2_048 {
@@ -328,9 +382,12 @@ mod tests {
       let _entry = cached_token(&mut cache, 1, &text)?;
     }
     let repeated = cached_token_handle(cached_token(&mut cache, 1, "stable")?)?;
-    ensure(
-      original.ptr_eq(&repeated),
+    ensure_that(
+      (original.to_owned(), repeated.to_owned()),
       "constant-time stored hashes must preserve entries across table growth",
+      |(left, right)| left.ptr_eq(right),
     )
+    .map(drop)
+    .map_err(TestError::from)
   }
 }

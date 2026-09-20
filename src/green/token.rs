@@ -94,13 +94,47 @@ impl fmt::Display for GreenToken {
 
 #[cfg(test)]
 mod tests {
+  /// Native fixture and assertion failures for this module.
+  #[derive(Debug, thiserror::Error)]
+  enum TestError {
+    /// Native green assertion or fixture failure.
+    #[error(transparent)]
+    Green(#[from] ResultFailure<crate::GreenError>),
+    /// Native length conversion assertion or fixture failure.
+    #[error(transparent)]
+    LengthConversion(#[from] ResultFailure<std::num::TryFromIntError>),
+    /// Native kind assertion or fixture failure.
+    #[error(transparent)]
+    Kind(#[from] ComparisonFailure<SyntaxKind, SyntaxKind>),
+    /// Native text assertion or fixture failure.
+    #[error(transparent)]
+    Text(#[from] ComparisonFailure<String, String>),
+    /// Native length assertion or fixture failure.
+    #[error(transparent)]
+    Length(#[from] ComparisonFailure<crate::TextSize, crate::TextSize>),
+    /// Native token assertion or fixture failure.
+    #[error(transparent)]
+    Token(#[from] ComparisonFailure<GreenToken, GreenToken>),
+    /// Native hash assertion or fixture failure.
+    #[error(transparent)]
+    Hash(#[from] ComparisonFailure<u64, u64>),
+    /// Native count assertion or fixture failure.
+    #[error(transparent)]
+    Count(#[from] ComparisonFailure<usize, usize>),
+    /// Native shared assertion or fixture failure.
+    #[error(transparent)]
+    Shared(#[from] PredicateFailure<(GreenToken, GreenToken)>),
+  }
+
   use std::hash::Hash;
 
-  use strict_test_support::TestFailure;
-  use strict_test_support::ensure;
+  use strict_test_support::ComparisonFailure;
+  use strict_test_support::PredicateFailure;
+  use strict_test_support::ResultFailure;
   use strict_test_support::ensure_eq;
   use strict_test_support::ensure_ne;
   use strict_test_support::ensure_ok;
+  use strict_test_support::ensure_that;
 
   use super::GreenToken;
   use crate::SyntaxKind;
@@ -109,39 +143,51 @@ mod tests {
   use crate::test_support::ensure_same_hash;
 
   /// Construct a green token through its real fallible API.
-  fn token(kind: u16, text: &str) -> Result<GreenToken, TestFailure> {
+  fn token(kind: u16, text: &str) -> Result<GreenToken, ResultFailure<crate::GreenError>> {
     ensure_ok(GreenToken::new(SyntaxKind(kind), text), "the green token must allocate")
   }
 
   #[test]
-  fn token_handles_preserve_compact_and_shared_text_contracts() -> Result<(), TestFailure> {
+  fn token_handles_preserve_compact_and_shared_text_contracts() -> Result<(), TestError> {
     for text in ["", "short", "a token text long enough to spill", "aβ🙂"] {
       let green = token(7, text)?;
-      ensure(green.kind() == SyntaxKind(7), "the token kind must remain exact")?;
-      ensure_eq(&green.text(), &text, "the token text must remain exact")?;
+      ensure_eq(green.kind(), SyntaxKind(7), "the token kind must remain exact")?;
+      ensure_eq(green.text().to_owned(), text.to_owned(), "the token text must remain exact")?;
       let expected_len = ensure_ok(TextSize::try_from(text.len()), "the fixture length must fit")?;
-      ensure(green.text_len() == expected_len, "the token length must count UTF-8 bytes")?;
-      ensure_eq(&green.to_string(), &text.to_owned(), "token display must preserve text")?;
+      ensure_eq(green.text_len(), expected_len.to_owned(), "the token length must count UTF-8 bytes")?;
+      ensure_eq(green.to_string(), text.to_owned(), "token display must preserve text")?;
     }
     Ok(())
   }
 
   #[test]
-  fn token_identity_is_distinct_from_structural_equality() -> Result<(), TestFailure> {
+  fn token_identity_is_distinct_from_structural_equality() -> Result<(), TestError> {
     let first = token(1, "same")?;
     let shared = first.clone();
     let separate = token(1, "same")?;
     let different_kind = token(2, "same")?;
     let different_text = token(1, "different")?;
 
-    ensure(first.ptr_eq(&shared), "cloning a token handle must retain allocation identity")?;
-    ensure(!first.ptr_eq(&separate), "separate equal tokens must retain distinct allocations")?;
-    ensure_eq(&first, &separate, "separate equal tokens must compare structurally")?;
-    ensure_ne(&first, &different_kind, "different kinds must compare unequal")?;
-    ensure_ne(&first, &different_text, "different text must compare unequal")?;
+    ensure_that(
+      (first.to_owned(), shared.to_owned()),
+      "cloning a token handle must retain allocation identity",
+      |(left, right)| left.ptr_eq(right),
+    )?;
+    ensure_that(
+      (first.to_owned(), separate.to_owned()),
+      "separate equal tokens must retain distinct allocations",
+      |(left, right)| !left.ptr_eq(right),
+    )?;
     ensure_eq(
-      &format!("{first:?}"),
-      &"GreenToken { kind: SyntaxKind(1), text: \"same\" }".to_owned(),
+      first.to_owned(),
+      separate.to_owned(),
+      "separate equal tokens must compare structurally",
+    )?;
+    ensure_ne(first.to_owned(), different_kind.to_owned(), "different kinds must compare unequal")?;
+    ensure_ne(first.to_owned(), different_text.to_owned(), "different text must compare unequal")?;
+    ensure_eq(
+      format!("{first:?}"),
+      "GreenToken { kind: SyntaxKind(1), text: \"same\" }".to_owned(),
       "token debug output must expose stable semantic metadata",
     )?;
 
@@ -157,10 +203,14 @@ mod tests {
       GreenToken::hash_identity,
       "cloned token handles must produce equal allocation-identity hashes",
     )
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   #[test]
-  fn token_handle_remains_one_machine_word() -> Result<(), TestFailure> {
+  fn token_handle_remains_one_machine_word() -> Result<(), TestError> {
     ensure_one_word::<GreenToken>("a green token handle must remain one machine word")
+      .map(drop)
+      .map_err(TestError::from)
   }
 }

@@ -67,10 +67,14 @@ macro_rules! define_editor_id {
   };
 }
 
-define_editor_id!(/// Stable opaque ID for a node inside one editor.
-EditorNodeId);
-define_editor_id!(/// Stable opaque ID for a token inside one editor.
-EditorTokenId);
+define_editor_id!(
+  /// Stable opaque ID for a node inside one editor.
+  EditorNodeId
+);
+define_editor_id!(
+  /// Stable opaque ID for a token inside one editor.
+  EditorTokenId
+);
 
 /// Stable opaque ID for either editor element variant.
 pub type EditorElementId = NodeOrToken<EditorNodeId, EditorTokenId>;
@@ -1161,15 +1165,123 @@ fn mark_dirty_ancestors(original: &[EditorRecord], planned: &mut [PlannedRecord]
 
 #[cfg(test)]
 mod tests {
+  /// Native source node lookup retained on both sides of a comparison.
+  type SourceNodeLookup = Result<EditorNodeId, EditError>;
+  /// Native completion result retained on both sides of a comparison.
+  type CompletionResult = Result<SyntaxNode, EditError>;
+  /// Native length plan result retained on both sides of a comparison.
+  type LengthPlanResult = Result<(), EditError>;
+
+  /// Native fixture and assertion failures for this module.
+  #[derive(Debug, thiserror::Error)]
+  enum TestError {
+    /// Native condition assertion or fixture failure.
+    #[error(transparent)]
+    Condition(#[from] ConditionFailure),
+    /// Native green assertion or fixture failure.
+    #[error(transparent)]
+    Green(#[from] ResultFailure<GreenError>),
+    /// Native edit assertion or fixture failure.
+    #[error(transparent)]
+    Edit(#[from] ResultFailure<EditError>),
+    /// Native element assertion or fixture failure.
+    #[error(transparent)]
+    Element(#[from] OptionFailure<EditorElementId>),
+    /// Native node assertion or fixture failure.
+    #[error(transparent)]
+    Node(#[from] OptionFailure<EditorNodeId>),
+    /// Native token assertion or fixture failure.
+    #[error(transparent)]
+    Token(#[from] OptionFailure<super::EditorTokenId>),
+    /// Native source node assertion or fixture failure.
+    #[error(transparent)]
+    SourceNode(#[from] OptionFailure<SyntaxNode>),
+    /// Native source token assertion or fixture failure.
+    #[error(transparent)]
+    SourceToken(#[from] OptionFailure<crate::cursor::SyntaxToken>),
+    /// Native index assertion or fixture failure.
+    #[error(transparent)]
+    Index(#[from] OptionFailure<usize>),
+    /// Native text assertion or fixture failure.
+    #[error(transparent)]
+    Text(#[from] OptionFailure<String>),
+    /// Native source assertion or fixture failure.
+    #[error(transparent)]
+    Source(#[from] ComparisonFailure<SyntaxNode, SyntaxNode>),
+    /// Native node comparison assertion or fixture failure.
+    #[error(transparent)]
+    NodeComparison(#[from] ComparisonFailure<EditorNodeId, EditorNodeId>),
+    /// Native children assertion or fixture failure.
+    #[error(transparent)]
+    Children(#[from] ComparisonFailure<Vec<EditorElementId>, Vec<EditorElementId>>),
+    /// Native element comparison assertion or fixture failure.
+    #[error(transparent)]
+    ElementComparison(#[from] ComparisonFailure<EditorElementId, EditorElementId>),
+    /// Native parent assertion or fixture failure.
+    #[error(transparent)]
+    Parent(#[from] ComparisonFailure<Option<EditorNodeId>, Option<EditorNodeId>>),
+    /// Native range assertion or fixture failure.
+    #[error(transparent)]
+    Range(#[from] ComparisonFailure<TextRange, TextRange>),
+    /// Native node lookup assertion or fixture failure.
+    #[error(transparent)]
+    NodeLookup(#[from] ComparisonFailure<SourceNodeLookup, SourceNodeLookup>),
+    /// Native optional index assertion or fixture failure.
+    #[error(transparent)]
+    OptionalIndex(#[from] ComparisonFailure<Option<usize>, Option<usize>>),
+    /// Native length assertion or fixture failure.
+    #[error(transparent)]
+    Length(#[from] ComparisonFailure<TextSize, TextSize>),
+    /// Native text comparison assertion or fixture failure.
+    #[error(transparent)]
+    TextComparison(#[from] ComparisonFailure<String, String>),
+    /// Native optional text assertion or fixture failure.
+    #[error(transparent)]
+    OptionalText(#[from] ComparisonFailure<Option<String>, Option<String>>),
+    /// Native count assertion or fixture failure.
+    #[error(transparent)]
+    Count(#[from] ComparisonFailure<usize, usize>),
+    /// Native completion assertion or fixture failure.
+    #[error(transparent)]
+    Completion(#[from] ComparisonFailure<CompletionResult, CompletionResult>),
+    /// Native planning assertion or fixture failure.
+    #[error(transparent)]
+    Planning(#[from] ComparisonFailure<LengthPlanResult, LengthPlanResult>),
+    /// Native detached assertion or fixture failure.
+    #[error(transparent)]
+    Detached(#[from] PredicateFailure<Vec<EditorElementId>>),
+    /// Native rejection assertion or fixture failure.
+    #[error(transparent)]
+    Rejection(#[from] Box<PredicateFailure<RejectionObservation>>),
+    /// Complete reference-model metadata mismatch.
+    #[error(transparent)]
+    Model(#[from] Box<PredicateFailure<FlatModelObservation>>),
+    /// Complete generated mutation outcome mismatch.
+    #[error(transparent)]
+    Transition(#[from] Box<PredicateFailure<EditTransition>>),
+    /// Complete foreign-owner query and mutation outcomes.
+    #[error(transparent)]
+    Foreign(#[from] Box<PredicateFailure<ForeignObservation>>),
+    /// Native green nodes assertion or fixture failure.
+    #[error(transparent)]
+    GreenNodes(#[from] PredicateFailure<(GreenNode, GreenNode)>),
+  }
+
   use std::collections::HashSet;
 
   use proptest::collection::vec as strategy_vec;
   use proptest::strict::ensure_property;
-  use strict_test_support::TestFailure;
+  use strict_test_support::ComparisonFailure;
+  use strict_test_support::ConditionFailure;
+  use strict_test_support::OptionFailure;
+  use strict_test_support::PredicateFailure;
+  use strict_test_support::ResultFailure;
   use strict_test_support::ensure;
   use strict_test_support::ensure_eq;
+  use strict_test_support::ensure_ne;
   use strict_test_support::ensure_ok;
   use strict_test_support::ensure_some;
+  use strict_test_support::ensure_that;
 
   use super::EditError;
   use super::EditorElementId;
@@ -1191,17 +1303,17 @@ mod tests {
   use crate::cursor::SyntaxNode;
 
   /// Build a green token fixture with the shared editor token kind.
-  fn token(text: &str) -> Result<GreenToken, TestFailure> {
+  fn token(text: &str) -> Result<GreenToken, ResultFailure<GreenError>> {
     ensure_ok(GreenToken::new(SyntaxKind(1), text), "the editor token fixture must allocate")
   }
 
   /// Build a green node fixture.
-  fn node(kind: u16, children: impl IntoIterator<Item = GreenElement>) -> Result<GreenNode, TestFailure> {
+  fn node(kind: u16, children: impl IntoIterator<Item = GreenElement>) -> Result<GreenNode, ResultFailure<GreenError>> {
     ensure_ok(GreenNode::new(SyntaxKind(kind), children), "the editor node fixture must allocate")
   }
 
   /// Build a flat token root from borrowed or owned text values.
-  fn flat_root<Text>(texts: &[Text]) -> Result<SyntaxNode, TestFailure>
+  fn flat_root<Text>(texts: &[Text]) -> Result<SyntaxNode, ResultFailure<GreenError>>
   where
     Text: AsRef<str>,
   {
@@ -1213,7 +1325,7 @@ mod tests {
   }
 
   /// Build a root containing `left(a, b)` and `right(c)`.
-  fn nested_root() -> Result<SyntaxNode, TestFailure> {
+  fn nested_root() -> Result<SyntaxNode, ResultFailure<GreenError>> {
     let left = node(2, [GreenElement::from(token("a")?), GreenElement::from(token("b")?)])?;
     let right = node(3, [GreenElement::from(token("c")?)])?;
     Ok(SyntaxNode::new_root(node(0, [
@@ -1223,12 +1335,12 @@ mod tests {
   }
 
   /// Extract a token ID from an editor element ID.
-  fn token_id(element: &EditorElementId) -> Result<super::EditorTokenId, TestFailure> {
+  fn token_id(element: &EditorElementId) -> Result<super::EditorTokenId, OptionFailure<super::EditorTokenId>> {
     ensure_some(element.as_token().cloned(), "the editor element must be a token ID")
   }
 
   /// Extract a node ID from an editor element ID.
-  fn node_id(element: &EditorElementId) -> Result<EditorNodeId, TestFailure> {
+  fn node_id(element: &EditorElementId) -> Result<EditorNodeId, OptionFailure<EditorNodeId>> {
     ensure_some(element.as_node().cloned(), "the editor element must be a node ID")
   }
 
@@ -1257,28 +1369,64 @@ mod tests {
     }
   }
 
-  /// Observe every public metadata field for a stable set of IDs.
-  fn observe(editor: &SyntaxEditor, elements: &[EditorElementId]) -> Result<Vec<String>, TestFailure> {
-    let mut observations = Vec::with_capacity(elements.len());
-    for element in elements {
-      let kind = ensure_ok(editor.kind(element), "the observed ID kind must resolve")?;
-      let parent = ensure_ok(editor.parent(element), "the observed ID parent must resolve")?;
-      let index = ensure_ok(editor.index(element), "the observed ID index must resolve")?;
-      let text_len = ensure_ok(editor.text_len(element), "the observed ID length must resolve")?;
-      let range = ensure_ok(editor.text_range(element), "the observed ID range must resolve")?;
-      let child_count = match element {
-        NodeOrToken::Node(node) => ensure_ok(editor.children(node), "observed node children must resolve")?.len(),
-        NodeOrToken::Token(_) => 0,
-      };
-      let token_text = match element {
-        NodeOrToken::Node(_) => String::new(),
-        NodeOrToken::Token(token) => ensure_ok(editor.token_text(token), "observed token text must resolve")?.to_owned(),
-      };
-      observations.push(format!(
-        "{kind:?}|{parent:?}|{index:?}|{text_len:?}|{range:?}|{child_count}|{token_text}"
-      ));
-    }
-    Ok(observations)
+  /// Native child-order or token-text lookup retained by an element observation.
+  type ObservedContent = NodeOrToken<Result<Vec<EditorElementId>, EditError>, Result<String, EditError>>;
+
+  /// Complete typed runner failure for generated valid edit sequences.
+  type ValidSequenceFailure = Box<proptest::test_runner::PropertyFailure<SequenceInput, SequenceObservation, SequenceFailure>>;
+
+  /// Complete typed runner failure for generated rejected edits.
+  type InvalidSequenceFailure = Box<proptest::test_runner::PropertyFailure<(Vec<String>, u8), RejectionObservation, TestError>>;
+
+  /// Complete public metadata observed for one stable editor ID.
+  #[derive(Debug, PartialEq, Eq)]
+  struct ElementObservation {
+    /// Exact ID queried, including editor ownership.
+    id:       EditorElementId,
+    /// Native kind lookup outcome.
+    kind:     Result<SyntaxKind, EditError>,
+    /// Native parent lookup outcome.
+    parent:   Result<Option<EditorNodeId>, EditError>,
+    /// Native position lookup outcome.
+    index:    Result<Option<usize>, EditError>,
+    /// Native byte-length lookup outcome.
+    text_len: Result<TextSize, EditError>,
+    /// Native range lookup outcome.
+    range:    Result<TextRange, EditError>,
+    /// Complete ordered child IDs or exact token text, with lookup failures intact.
+    content:  ObservedContent,
+  }
+
+  /// Observe every public metadata field without projecting failures or child identities.
+  fn observe(editor: &SyntaxEditor, elements: &[EditorElementId]) -> Vec<ElementObservation> {
+    elements
+      .iter()
+      .map(|element| ElementObservation {
+        id:       element.clone(),
+        kind:     editor.kind(element),
+        parent:   editor.parent(element),
+        index:    editor.index(element),
+        text_len: editor.text_len(element),
+        range:    editor.text_range(element),
+        content:  match element {
+          NodeOrToken::Node(node) => NodeOrToken::Node(editor.children(node)),
+          NodeOrToken::Token(token) => NodeOrToken::Token(editor.token_text(token).map(str::to_owned)),
+        },
+      })
+      .collect()
+  }
+
+  /// Native edit outcome and both complete public views around a rejected transaction.
+  #[derive(Debug)]
+  struct RejectionObservation {
+    /// Complete operation outcome, including an unexpected successful splice.
+    actual:   Result<super::SpliceOutcome, EditError>,
+    /// Exact expected rejection.
+    expected: EditError,
+    /// Public state before the operation.
+    before:   Vec<ElementObservation>,
+    /// Public state after the operation.
+    after:    Vec<ElementObservation>,
   }
 
   /// Editor fixture whose complete public view is observed around rejected transactions.
@@ -1301,14 +1449,14 @@ mod tests {
 
   impl RejectionFixture {
     /// Build the nested source and its complete observation set.
-    fn new() -> Result<Self, TestFailure> {
+    fn new() -> Result<Self, TestError> {
       let source = nested_root()?;
       let left_source = ensure_some(source.children().next(), "the left source node must exist")?;
       let editor = SyntaxEditor::new(&source);
       let root = editor.root_id();
       let root_element = EditorElementId::Node(root.clone());
       let root_children = ensure_ok(editor.children(&root), "the root children must resolve")?;
-      let left = node_id(ensure_some(root_children.first(), "the left ID must exist")?)?;
+      let left = node_id(&ensure_some(root_children.first().cloned(), "the left ID must exist")?)?;
       let left_children = ensure_ok(editor.children(&left), "the left children must resolve")?;
       let duplicate = ensure_some(left_children.first().cloned(), "the duplicate insertion ID must exist")?;
       let mut observed_ids = vec![root_element.clone()];
@@ -1325,50 +1473,58 @@ mod tests {
       })
     }
 
-    /// Run one rejected operation and compare every public field before and after it.
+    /// Run one rejected operation and retain its complete before/after evidence.
     fn rejects_without_change(
       &mut self,
       expected: EditError,
-      operation: impl FnOnce(&mut SyntaxEditor) -> Result<(), EditError>,
+      operation: impl FnOnce(&mut SyntaxEditor) -> Result<super::SpliceOutcome, EditError>,
       message: &'static str,
-    ) -> Result<(), TestFailure> {
-      let before = observe(&self.editor, &self.observed_ids)?;
+    ) -> Result<RejectionObservation, Box<PredicateFailure<RejectionObservation>>> {
+      let before = observe(&self.editor, &self.observed_ids);
       let actual = operation(&mut self.editor);
-      ensure(actual == Err(expected), message)?;
-      ensure(
-        observe(&self.editor, &self.observed_ids)? == before,
-        "a rejected transaction must preserve every public editor field",
+      let after = observe(&self.editor, &self.observed_ids);
+      ensure_that(
+        RejectionObservation {
+          actual,
+          expected,
+          before,
+          after,
+        },
+        message,
+        |observation| observation.actual.as_ref().err() == Some(&observation.expected) && observation.before == observation.after,
       )
+      .map_err(Box::new)
     }
   }
 
   #[test]
-  fn source_lookup_uses_complete_paths_and_imports_are_independent() -> Result<(), TestFailure> {
+  fn source_lookup_uses_complete_paths_and_imports_are_independent() -> Result<(), TestError> {
     let empty = node(4, std::iter::empty())?;
     let source = SyntaxNode::new_root(node(0, [GreenElement::from(empty.clone()), GreenElement::from(empty)])?);
     let source_children = source.children().collect::<Vec<_>>();
-    let first_source = ensure_some(source_children.first(), "the first repeated source node must exist")?;
-    let second_source = ensure_some(source_children.get(1), "the second repeated source node must exist")?;
+    let first_source = ensure_some(source_children.first().cloned(), "the first repeated source node must exist")?;
+    let second_source = ensure_some(source_children.get(1).cloned(), "the second repeated source node must exist")?;
     ensure_eq(
-      first_source,
-      second_source,
+      first_source.to_owned(),
+      second_source.to_owned(),
       "public cursor identity intentionally coincides for repeated zero-width allocations",
     )?;
 
     let mut editor = SyntaxEditor::new(&source);
-    let first_id = ensure_ok(editor.node_id(first_source), "the first complete source path must resolve")?;
-    let second_id = ensure_ok(editor.node_id(second_source), "the second complete source path must resolve")?;
-    ensure(
-      first_id != second_id,
+    let first_id = ensure_ok(editor.node_id(&first_source), "the first complete source path must resolve")?;
+    let second_id = ensure_ok(editor.node_id(&second_source), "the second complete source path must resolve")?;
+    ensure_ne(
+      first_id.to_owned(),
+      second_id.to_owned(),
       "complete child-index paths must distinguish repeated zero-width nodes",
     )?;
     let root_id = editor.root_id();
-    ensure(
-      ensure_ok(editor.children(&root_id), "the source root children must resolve")?
-        == vec![
-          EditorElementId::Node(first_id.clone()),
-          EditorElementId::Node(second_id.clone()),
-        ],
+    ensure_eq(
+      ensure_ok(editor.children(&root_id), "the source root children must resolve")?,
+      vec![
+        EditorElementId::Node(first_id.clone()),
+        EditorElementId::Node(second_id.clone()),
+      ],
       "source IDs must follow source child order",
     )?;
 
@@ -1380,33 +1536,39 @@ mod tests {
       editor.import_green(GreenElement::from(first_source.green().clone())),
       "the green import must succeed",
     )?;
-    ensure(
-      imported_first != imported_second,
+    ensure_ne(
+      imported_first.to_owned(),
+      imported_second.to_owned(),
       "repeated imports must create independent stable components",
     )?;
     for imported in [&imported_first, &imported_second] {
-      ensure(
-        ensure_ok(editor.parent(imported), "an imported parent query must resolve")?.is_none(),
+      ensure_eq(
+        ensure_ok(editor.parent(imported), "an imported parent query must resolve")?,
+        None,
         "every imported component must begin detached",
       )?;
-      ensure(
-        ensure_ok(editor.text_range(imported), "an imported range query must resolve")? == TextRange::empty(TextSize::from(0)),
+      ensure_eq(
+        ensure_ok(editor.text_range(imported), "an imported range query must resolve")?,
+        TextRange::empty(TextSize::from(0)),
         "every imported component root must be rebased to zero",
       )?;
     }
 
     let outside = flat_root(&["outside"])?;
-    ensure(
-      editor.node_id(&outside) == Err(EditError::UnknownSourceElement),
+    ensure_eq(
+      editor.node_id(&outside),
+      Err(EditError::UnknownSourceElement),
       "node lookup must reject a source outside the selected subtree",
     )
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   /// Local alias used to make raw syntax-element conversion explicit.
   type GreenCursorElement = crate::cursor::SyntaxElement;
 
   #[test]
-  fn detach_updates_complete_metadata_and_preserves_the_source() -> Result<(), TestFailure> {
+  fn detach_updates_complete_metadata_and_preserves_the_source() -> Result<(), TestError> {
     let source = flat_root(&["a", "b", "c"])?;
     let source_tokens = source
       .children_with_tokens()
@@ -1421,31 +1583,35 @@ mod tests {
       ensure_ok(editor.detach(&middle), "the attached token must detach")?,
       "the first detach must report true",
     )?;
-    ensure(
-      ensure_ok(editor.parent(&middle), "the detached parent query must resolve")?.is_none(),
+    ensure_eq(
+      ensure_ok(editor.parent(&middle), "the detached parent query must resolve")?,
+      None,
       "the detached token must become a component root",
     )?;
-    ensure(
-      ensure_ok(editor.index(&middle), "the detached index query must resolve")?.is_none(),
+    ensure_eq(
+      ensure_ok(editor.index(&middle), "the detached index query must resolve")?,
+      None,
       "the detached token must have no parent index",
     )?;
-    ensure(
-      ensure_ok(editor.text_range(&middle), "the detached range must resolve")? == TextRange::new(TextSize::from(0), TextSize::from(1)),
+    ensure_eq(
+      ensure_ok(editor.text_range(&middle), "the detached range must resolve")?,
+      TextRange::new(TextSize::from(0), TextSize::from(1)),
       "the detached token range must rebase to zero",
     )?;
-    ensure(
+    ensure_eq(
       ensure_ok(
         editor.text_len(&EditorElementId::Node(root.clone())),
         "the edited root length must resolve",
-      )? == TextSize::from(2),
+      )?,
+      TextSize::from(2),
       "the old parent length must shrink",
     )?;
-    ensure(
-      ensure_ok(editor.children(&root), "the edited child order must resolve")?
-        == vec![
-          ensure_some(children.first().cloned(), "the first child must exist")?,
-          ensure_some(children.get(2).cloned(), "the final child must exist")?,
-        ],
+    ensure_eq(
+      ensure_ok(editor.children(&root), "the edited child order must resolve")?,
+      vec![
+        ensure_some(children.first().cloned(), "the first child must exist")?,
+        ensure_some(children.get(2).cloned(), "the final child must exist")?,
+      ],
       "the old parent must reindex its unaffected children",
     )?;
     ensure(
@@ -1460,26 +1626,30 @@ mod tests {
       "the source root is already detached",
     )?;
     ensure_eq(
-      &source.to_string(),
-      &"abc".to_owned(),
+      source.to_string(),
+      "abc".to_owned(),
       "editing must never modify the immutable source",
     )?;
-    ensure(
-      source_tokens.get(1).map(|token| token.text()) == Some("b"),
+    ensure_eq(
+      source_tokens.get(1).map(|token| token.text().to_owned()),
+      Some("b".to_owned()),
       "pre-existing source cursors must remain readable",
     )
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   #[test]
-  fn splice_defines_reorder_reinsertion_and_detachment_without_index_ambiguity() -> Result<(), TestFailure> {
+  fn splice_defines_reorder_reinsertion_and_detachment_without_index_ambiguity() -> Result<(), TestError> {
     let source = flat_root(&["a", "b", "c"])?;
     let mut editor = SyntaxEditor::new(&source);
     let root = editor.root_id();
     let original = ensure_ok(editor.children(&root), "the original child sequence must resolve")?;
     let c = ensure_some(original.get(2).cloned(), "the c ID must exist")?;
     let outcome = ensure_ok(editor.splice_children(&root, 0..1, [c]), "same-parent reordering must succeed")?;
-    ensure(
-      outcome.detached() == &original[..1],
+    ensure_eq(
+      outcome.detached().to_owned(),
+      original.iter().take(1).cloned().collect::<Vec<_>>(),
       "the removed non-reinserted prefix must be reported detached",
     )?;
     let reordered = ensure_ok(editor.children(&root), "the reordered sequence must resolve")?;
@@ -1492,8 +1662,8 @@ mod tests {
       .collect::<Result<Vec<_>, _>>()?
       .join("");
     ensure_eq(
-      &reordered_text,
-      &"cb".to_owned(),
+      reordered_text.to_owned(),
+      "cb".to_owned(),
       "same-parent movement must use the locked original-sequence rule",
     )?;
 
@@ -1506,18 +1676,22 @@ mod tests {
       editor.splice_children(&root, 1..2, [b]),
       "reinsertion from the deletion range must succeed",
     )?;
-    ensure(
-      outcome.detached().is_empty(),
+    ensure_that(
+      outcome.detached().to_owned(),
       "a reinserted range element must not be reported detached",
+      |subject| subject.is_empty(),
     )?;
-    ensure(
-      ensure_ok(editor.children(&root), "the reinserted sequence must resolve")? == original,
+    ensure_eq(
+      ensure_ok(editor.children(&root), "the reinserted sequence must resolve")?,
+      original.to_owned(),
       "reinserting the sole deleted element in place must preserve exact order",
     )
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   #[test]
-  fn splice_moves_across_parents_and_accepts_both_import_surfaces() -> Result<(), TestFailure> {
+  fn splice_moves_across_parents_and_accepts_both_import_surfaces() -> Result<(), TestError> {
     let source = nested_root()?;
     let mut source_nodes = source.children();
     let left_source = ensure_some(source_nodes.next(), "the source left node must exist")?;
@@ -1535,17 +1709,19 @@ mod tests {
       editor.splice_children(&right, 1..1, [EditorElementId::Token(b.clone())]),
       "a cross-parent move must succeed",
     )?;
-    ensure(
-      outcome.detached().is_empty(),
+    ensure_that(
+      outcome.detached().to_owned(),
       "a moved insertion remains attached and must not be reported detached",
+      |subject| subject.is_empty(),
     )?;
-    ensure(
-      ensure_ok(editor.parent(&EditorElementId::Token(b.clone())), "the moved parent must resolve")? == Some(right.clone()),
+    ensure_eq(
+      ensure_ok(editor.parent(&EditorElementId::Token(b.clone())), "the moved parent must resolve")?,
+      Some(right.clone()),
       "the moved token must adopt its target parent",
     )?;
     ensure_eq(
-      &ensure_ok(editor.children(&left), "the source parent children must resolve")?.len(),
-      &1,
+      ensure_ok(editor.children(&left), "the source parent children must resolve")?.len(),
+      1,
       "the source parent must shrink",
     )?;
 
@@ -1565,19 +1741,21 @@ mod tests {
     )?;
     let completed = ensure_ok(editor.into_syntax(&root), "the detached source root must complete")?;
     ensure_eq(
-      &completed.to_string(),
-      &"axycb".to_owned(),
+      completed.to_string(),
+      "axycb".to_owned(),
       "cross-parent and imported insertions must preserve target source order",
     )?;
     ensure_eq(
-      &source.to_string(),
-      &"abc".to_owned(),
+      source.to_string(),
+      "abc".to_owned(),
       "completion must leave the original tree unchanged",
     )
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   #[test]
-  fn rejected_splices_preserve_the_complete_public_editor_view() -> Result<(), TestFailure> {
+  fn rejected_splices_preserve_the_complete_public_editor_view() -> Result<(), TestError> {
     let mut fixture = RejectionFixture::new()?;
     let root = fixture.root.clone();
     fixture.rejects_without_change(
@@ -1587,15 +1765,13 @@ mod tests {
         child_count: 2,
       },
       |editor| {
-        editor
-          .splice_children(
-            &root,
-            std::ops::Range {
-              start: 2, end: 1
-            },
-            std::iter::empty(),
-          )
-          .map(|_| ())
+        editor.splice_children(
+          &root,
+          std::ops::Range {
+            start: 2, end: 1
+          },
+          std::iter::empty(),
+        )
       },
       "a reversed range must be rejected",
     )?;
@@ -1606,7 +1782,7 @@ mod tests {
         end:         3,
         child_count: 2,
       },
-      |editor| editor.splice_children(&root, 0..3, std::iter::empty()).map(|_| ()),
+      |editor| editor.splice_children(&root, 0..3, std::iter::empty()),
       "an end beyond the child sequence must be rejected",
     )?;
     let left = fixture.left.clone();
@@ -1616,14 +1792,14 @@ mod tests {
         first_position:     0,
         duplicate_position: 1,
       },
-      |editor| editor.splice_children(&left, 0..0, [duplicate.clone(), duplicate]).map(|_| ()),
+      |editor| editor.splice_children(&left, 0..0, [duplicate.clone(), duplicate]),
       "duplicate insertion IDs must report both positions",
     )?;
     let left = fixture.left.clone();
     let root_element = fixture.root_element.clone();
     fixture.rejects_without_change(
       EditError::Cycle,
-      |editor| editor.splice_children(&left, 0..0, [root_element]).map(|_| ()),
+      |editor| editor.splice_children(&left, 0..0, [root_element]),
       "inserting an ancestor below its descendant must be rejected",
     )?;
     let foreign_source = flat_root(&["foreign"])?;
@@ -1637,7 +1813,7 @@ mod tests {
     let left = fixture.left.clone();
     fixture.rejects_without_change(
       EditError::ForeignId,
-      |editor| editor.splice_children(&left, 0..0, [foreign_id]).map(|_| ()),
+      |editor| editor.splice_children(&left, 0..0, [foreign_id]),
       "an insertion owned by another editor must be rejected",
     )?;
     ensure_ok(
@@ -1648,15 +1824,16 @@ mod tests {
   }
 
   #[test]
-  fn completion_requires_a_component_root_and_reuses_unchanged_green_allocations() -> Result<(), TestFailure> {
+  fn completion_requires_a_component_root_and_reuses_unchanged_green_allocations() -> Result<(), TestError> {
     let source = nested_root()?;
     let mut source_children = source.children();
     let left_source = ensure_some(source_children.next(), "the source left node must exist")?;
     let right_source = ensure_some(source_children.next(), "the source right node must exist")?;
     let attached_editor = SyntaxEditor::new(&source);
     let attached_left = ensure_ok(attached_editor.node_id(&left_source), "the attached left path must resolve")?;
-    ensure(
-      attached_editor.into_syntax(&attached_left) == Err(EditError::RootStillAttached),
+    let non_root_completion = ensure_eq(
+      attached_editor.into_syntax(&attached_left),
+      Err(EditError::RootStillAttached),
       "completion must reject an attached node",
     )?;
 
@@ -1673,22 +1850,24 @@ mod tests {
     )?;
     let completed = ensure_ok(editor.into_syntax(&root), "the detached root must complete")?;
     ensure_eq(
-      &completed.to_string(),
-      &"zbc".to_owned(),
+      completed.to_string(),
+      "zbc".to_owned(),
       "completion must materialize the committed editor state",
     )?;
-    ensure(
-      !completed.green().ptr_eq(source.green()),
+    ensure_that(
+      (completed.green().to_owned(), source.green().to_owned()),
       "a dirty root must receive a new green allocation",
+      |(left, right)| !left.ptr_eq(right),
     )?;
     let completed_right = ensure_some(completed.children().nth(1), "the completed right node must exist")?;
-    ensure(
-      completed_right.green().ptr_eq(right_source.green()),
+    ensure_that(
+      (completed_right.green().to_owned(), right_source.green().to_owned()),
       "an unrelated unchanged branch must retain exact green allocation identity",
+      |(left, right)| left.ptr_eq(right),
     )?;
     ensure_eq(
-      &source.to_string(),
-      &"abc".to_owned(),
+      source.to_string(),
+      "abc".to_owned(),
       "completion must preserve the immutable source",
     )?;
 
@@ -1705,18 +1884,23 @@ mod tests {
       detached_editor.into_syntax(&detached_left),
       "a detached source node must complete independently",
     )?;
-    ensure(
-      detached.text_range() == TextRange::new(TextSize::from(0), TextSize::from(2)),
+    ensure_eq(
+      detached.text_range(),
+      TextRange::new(TextSize::from(0), TextSize::from(2)),
       "completion must rebase a detached component",
     )?;
-    ensure(
-      detached.green().ptr_eq(left_source.green()),
+    ensure_that(
+      (detached.green().to_owned(), left_source.green().to_owned()),
       "an unchanged detached component must reuse its original green allocation",
+      |(left, right)| left.ptr_eq(right),
     )
+    .map(|final_check| (non_root_completion, final_check))
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   #[test]
-  fn checked_length_planning_rejects_overflow_before_commit() -> Result<(), TestFailure> {
+  fn checked_length_planning_rejects_overflow_before_commit() -> Result<(), TestError> {
     let owner = EditorOwner::new();
     let first = super::EditorTokenId {
       owner: owner.clone(),
@@ -1731,12 +1915,12 @@ mod tests {
       planned_token(TextSize::from(u32::MAX)),
       planned_token(TextSize::from(1)),
     ];
-    ensure(
-      recompute_lengths(&owner, &mut planned)
-        == Err(EditError::Green(GreenError::TextLengthOverflow {
-          accumulated: TextSize::from(u32::MAX),
-          next:        TextSize::from(1),
-        })),
+    let overflow_plan = ensure_eq(
+      recompute_lengths(&owner, &mut planned),
+      Err(EditError::Green(GreenError::TextLengthOverflow {
+        accumulated: TextSize::from(u32::MAX),
+        next:        TextSize::from(1),
+      })),
       "the production bottom-up plan must reject aggregate text overflow",
     )?;
 
@@ -1752,14 +1936,18 @@ mod tests {
       planned_node(Some(second_node.clone()), vec![EditorElementId::Node(second_node)]),
       planned_node(Some(first_node.clone()), vec![EditorElementId::Node(first_node)]),
     ];
-    ensure(
-      recompute_lengths(&owner, &mut cyclic) == Err(EditError::Cycle),
+    ensure_eq(
+      recompute_lengths(&owner, &mut cyclic),
+      Err(EditError::Cycle),
       "the production bottom-up plan must reject a disconnected staged cycle",
     )
+    .map(|final_check| (overflow_plan, final_check))
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   #[test]
-  fn foreign_ownership_rejects_every_lookup_without_changing_local_state() -> Result<(), TestFailure> {
+  fn foreign_ownership_rejects_every_lookup_without_changing_local_state() -> Result<(), TestError> {
     let source = flat_root(&["local"])?;
     let foreign_source = flat_root(&["foreign"])?;
     let mut editor = SyntaxEditor::new(&source);
@@ -1781,57 +1969,85 @@ mod tests {
     let first_hash_insert = hashed_ids.insert(foreign_root.clone());
     let duplicate_hash_insert = hashed_ids.insert(foreign_root.clone());
     let outside_token = ensure_some(foreign_source.first_token(), "the foreign source token must exist")?;
-    let errors = vec![
-      editor.node_id(&foreign_source).err(),
-      editor.token_id(&outside_token).err(),
-      editor.kind(&foreign_root_element).err(),
-      editor.parent(&foreign_child).err(),
-      editor.index(&foreign_child).err(),
-      editor.children(&foreign_root).err(),
-      editor.text_len(&foreign_child).err(),
-      editor.text_range(&foreign_child).err(),
-      editor.token_text(&foreign_token).err(),
-      editor.detach(&foreign_child).err(),
-    ];
-    let after = ensure_ok(
-      editor.children(&local_root),
-      "the local child sequence must survive rejected foreign operations",
-    )?;
-    let completion_error = editor.into_syntax(&foreign_root).err();
-
-    ensure(
-      (
-        first_hash_insert,
-        duplicate_hash_insert,
-        errors,
-        before.clone(),
-        after,
-        completion_error,
-      ) == (
-        true,
-        false,
-        vec![
-          Some(EditError::UnknownSourceElement),
-          Some(EditError::UnknownSourceElement),
-          Some(EditError::ForeignId),
-          Some(EditError::ForeignId),
-          Some(EditError::ForeignId),
-          Some(EditError::ForeignId),
-          Some(EditError::ForeignId),
-          Some(EditError::ForeignId),
-          Some(EditError::ForeignId),
-          Some(EditError::ForeignId),
-        ],
-        before.clone(),
-        before,
-        Some(EditError::ForeignId),
-      ),
+    let observation = ForeignObservation {
+      first_hash_insert,
+      duplicate_hash_insert,
+      node: editor.node_id(&foreign_source),
+      token: editor.token_id(&outside_token),
+      kind: editor.kind(&foreign_root_element),
+      parent: editor.parent(&foreign_child),
+      index: editor.index(&foreign_child),
+      children: editor.children(&foreign_root),
+      text_len: editor.text_len(&foreign_child),
+      range: editor.text_range(&foreign_child),
+      text: editor.token_text(&foreign_token).map(str::to_owned),
+      detached: editor.detach(&foreign_child),
+      before,
+      after: editor.children(&local_root),
+      completion: editor.into_syntax(&foreign_root),
+    };
+    ensure_that(
+      observation,
       "foreign IDs must preserve hash identity, reject every public lookup, and leave local state unchanged",
+      |observed| {
+        observed.first_hash_insert
+          && !observed.duplicate_hash_insert
+          && observed.node == Err(EditError::UnknownSourceElement)
+          && observed.token == Err(EditError::UnknownSourceElement)
+          && observed.kind == Err(EditError::ForeignId)
+          && observed.parent == Err(EditError::ForeignId)
+          && observed.index == Err(EditError::ForeignId)
+          && observed.children == Err(EditError::ForeignId)
+          && observed.text_len == Err(EditError::ForeignId)
+          && observed.range == Err(EditError::ForeignId)
+          && observed.text == Err(EditError::ForeignId)
+          && observed.detached == Err(EditError::ForeignId)
+          && observed.after.as_ref() == Ok(&observed.before)
+          && observed.completion == Err(EditError::ForeignId)
+      },
     )
+    .map(drop)
+    .map_err(Box::new)
+    .map_err(TestError::from)
+  }
+
+  /// Complete native outcomes from foreign-owner queries and mutations.
+  #[derive(Debug)]
+  struct ForeignObservation {
+    /// Whether the first ID was newly inserted.
+    first_hash_insert:     bool,
+    /// Whether the cloned ID was incorrectly treated as distinct.
+    duplicate_hash_insert: bool,
+    /// Source node resolution.
+    node:                  Result<EditorNodeId, EditError>,
+    /// Source token resolution.
+    token:                 Result<super::EditorTokenId, EditError>,
+    /// Foreign kind lookup.
+    kind:                  Result<SyntaxKind, EditError>,
+    /// Foreign parent lookup.
+    parent:                Result<Option<EditorNodeId>, EditError>,
+    /// Foreign position lookup.
+    index:                 Result<Option<usize>, EditError>,
+    /// Foreign child-order lookup.
+    children:              Result<Vec<EditorElementId>, EditError>,
+    /// Foreign text-length lookup.
+    text_len:              Result<TextSize, EditError>,
+    /// Foreign range lookup.
+    range:                 Result<TextRange, EditError>,
+    /// Foreign token-text lookup.
+    text:                  Result<String, EditError>,
+    /// Rejected detachment, retaining an unexpected successful boolean.
+    detached:              Result<bool, EditError>,
+    /// Local child order before the queries.
+    before:                Vec<EditorElementId>,
+    /// Local child order after the rejected mutation.
+    after:                 Result<Vec<EditorElementId>, EditError>,
+    /// Rejected completion, retaining an unexpected syntax tree.
+    completion:            Result<SyntaxNode, EditError>,
   }
 
   /// Convert a generated selector into an index below a known non-zero bound.
-  fn bounded_index(selector: usize, exclusive_bound: usize) -> Result<usize, TestFailure> {
+  fn bounded_index(selector: usize, exclusive_bound: usize) -> Result<usize, OptionFailure<usize>> {
     ensure_some(
       selector.checked_rem(exclusive_bound),
       "the generated model bound must remain non-zero",
@@ -1860,7 +2076,7 @@ mod tests {
   }
 
   /// Apply the editor's locked same-parent movement rule to a plain reference sequence.
-  fn reference_move<Value: Clone>(values: &[Value], source_index: usize, boundary: usize) -> Result<Vec<Value>, TestFailure> {
+  fn reference_move<Value: Clone>(values: &[Value], source_index: usize, boundary: usize) -> Result<Vec<Value>, OptionFailure<Value>> {
     let moved = ensure_some(values.get(source_index).cloned(), "the generated move source must exist")?;
     let mut reordered = Vec::with_capacity(values.len());
     reordered.extend(
@@ -1883,29 +2099,29 @@ mod tests {
     Ok(reordered)
   }
 
+  /// Complete actual and expected metadata for a generated flat tree.
+  #[derive(Debug)]
+  struct FlatModelObservation {
+    /// Reference identities, retained even if the text model has a different arity.
+    ids:      Vec<EditorElementId>,
+    /// Reference text for each identity.
+    texts:    Vec<String>,
+    /// Native lookup results for the root and every attached reference identity.
+    actual:   Vec<ElementObservation>,
+    /// Complete expected root and child metadata.
+    expected: Vec<ElementObservation>,
+  }
+
   /// Compare every attached flat-tree field with an independent plain-text model.
   fn validate_flat_model(
     editor: &SyntaxEditor,
     root: &EditorNodeId,
     expected_ids: &[EditorElementId],
     expected_texts: &[String],
-  ) -> Result<(), TestFailure> {
-    let attached = ensure_ok(editor.children(root), "the generated attached sequence must resolve")?;
-    ensure(
-      attached == expected_ids,
-      "the generated attached ID order must match the reference sequence",
-    )?;
-    ensure_eq(
-      &expected_ids.len(),
-      &expected_texts.len(),
-      "the generated identity and text models must remain aligned",
-    )?;
-
-    let mut actual = Vec::with_capacity(expected_ids.len());
+  ) -> Result<FlatModelObservation, TestError> {
     let mut expected = Vec::with_capacity(expected_ids.len());
     let mut offset = TextSize::default();
     for (index, (element, text)) in expected_ids.iter().zip(expected_texts).enumerate() {
-      let token = token_id(element)?;
       let text_len = ensure_ok(
         crate::green::text_size_from_usize(text.len()),
         "the bounded generated token text must fit TextSize",
@@ -1914,44 +2130,65 @@ mod tests {
         crate::green::checked_text_add(offset, text_len),
         "the bounded generated model offset must fit TextSize",
       )?;
-      actual.push(format!(
-        "{:?}|{:?}|{:?}|{:?}|{:?}|{}",
-        ensure_ok(editor.kind(element), "the generated kind must resolve")?,
-        ensure_ok(editor.parent(element), "the generated parent must resolve")?,
-        ensure_ok(editor.index(element), "the generated index must resolve")?,
-        ensure_ok(editor.text_len(element), "the generated text length must resolve")?,
-        ensure_ok(editor.text_range(element), "the generated text range must resolve")?,
-        ensure_ok(editor.token_text(&token), "the generated token text must resolve")?,
-      ));
-      expected.push(format!(
-        "{:?}|{:?}|{:?}|{:?}|{:?}|{}",
-        SyntaxKind(1),
-        Some(root.clone()),
-        Some(index),
-        text_len,
-        TextRange::new(offset, end),
-        text,
-      ));
+      expected.push(ElementObservation {
+        id:       element.clone(),
+        kind:     Ok(SyntaxKind(1)),
+        parent:   Ok(Some(root.clone())),
+        index:    Ok(Some(index)),
+        text_len: Ok(text_len),
+        range:    Ok(TextRange::new(offset, end)),
+        content:  NodeOrToken::Token(Ok(text.clone())),
+      });
       offset = end;
     }
-    ensure_eq(
-      &actual.join("\n"),
-      &expected.join("\n"),
-      "generated kinds, parents, indices, lengths, ranges, and token text must match the plain model",
-    )?;
-    ensure(
-      (
-        ensure_ok(
-          editor.text_len(&EditorElementId::Node(root.clone())),
-          "the generated root length must resolve",
-        )?,
-        ensure_ok(
-          editor.text_range(&EditorElementId::Node(root.clone())),
-          "the generated root range must resolve",
-        )?,
-      ) == (offset, TextRange::new(TextSize::default(), offset)),
-      "the generated root metadata must equal the accumulated plain-model extent",
+    let root_element = EditorElementId::Node(root.clone());
+    expected.push(ElementObservation {
+      id:       root_element.clone(),
+      kind:     Ok(SyntaxKind(0)),
+      parent:   Ok(None),
+      index:    Ok(None),
+      text_len: Ok(offset),
+      range:    Ok(TextRange::new(TextSize::default(), offset)),
+      content:  NodeOrToken::Node(Ok(expected_ids.to_vec())),
+    });
+    let observed_ids = expected_ids.iter().cloned().chain([root_element]).collect::<Vec<_>>();
+    ensure_that(
+      FlatModelObservation {
+        ids: expected_ids.to_vec(),
+        texts: expected_texts.to_vec(),
+        actual: observe(editor, &observed_ids),
+        expected,
+      },
+      "generated identity order, text, kinds, parents, indices, lengths, and ranges must match the plain model",
+      |observation| observation.ids.len() == observation.texts.len() && observation.actual == observation.expected,
     )
+    .map_err(Box::new)
+    .map_err(TestError::from)
+  }
+
+  /// Native mutation outcomes retained by one successful reference-model transition.
+  #[derive(Debug)]
+  struct EditTransition {
+    /// Explicit detachment, when the command performs one.
+    detachment:        Option<Result<bool, EditError>>,
+    /// Complete splice outcome, including an unexpected rejection.
+    splice:            Result<super::SpliceOutcome, EditError>,
+    /// Ordered components the splice must detach.
+    expected_detached: Vec<EditorElementId>,
+  }
+
+  impl EditTransition {
+    /// Check the complete mutation outcome without discarding successful evidence.
+    fn validate(self, context: &'static str) -> Result<Self, Box<PredicateFailure<Self>>> {
+      ensure_that(self, context, |transition| {
+        transition.detachment.as_ref().is_none_or(|result| result == &Ok(true))
+          && transition
+            .splice
+            .as_ref()
+            .is_ok_and(|splice| splice.detached() == transition.expected_detached)
+      })
+      .map_err(Box::new)
+    }
   }
 
   /// Mutable editor and independent flat-tree model advanced as one unit.
@@ -1968,24 +2205,25 @@ mod tests {
 
   impl FlatEditModel<'_> {
     /// Append one newly imported token.
-    fn append(&mut self, inserted_text: String) -> Result<(), TestFailure> {
+    fn append(&mut self, inserted_text: String) -> Result<EditTransition, TestError> {
       let insertion = ensure_ok(
         self.editor.import_green(GreenElement::from(token(&inserted_text)?)),
         "a generated append token must import",
       )?;
       let boundary = self.expected_ids.len();
-      let outcome = ensure_ok(
-        self.editor.splice_children(self.root, boundary..boundary, [insertion.clone()]),
-        "a generated append must splice",
-      )?;
-      ensure(outcome.detached().is_empty(), "a generated append must detach nothing")?;
+      let transition = EditTransition {
+        detachment:        None,
+        splice:            self.editor.splice_children(self.root, boundary..boundary, [insertion.clone()]),
+        expected_detached: Vec::new(),
+      }
+      .validate("a generated append must succeed and detach nothing")?;
       self.expected_ids.push(insertion);
       self.expected_texts.push(inserted_text);
-      Ok(())
+      Ok(transition)
     }
 
     /// Move one attached token to a selected same-parent boundary.
-    fn move_attached(&mut self, source_selector: usize, boundary_selector: usize) -> Result<(), TestFailure> {
+    fn move_attached(&mut self, source_selector: usize, boundary_selector: usize) -> Result<EditTransition, TestError> {
       let source_index = bounded_index(source_selector, self.expected_ids.len())?;
       let boundary_bound = ensure_some(
         self.expected_ids.len().checked_add(1),
@@ -1993,18 +2231,21 @@ mod tests {
       )?;
       let boundary = bounded_index(boundary_selector, boundary_bound)?;
       let moved = ensure_some(self.expected_ids.get(source_index).cloned(), "the generated moved ID must exist")?;
-      let outcome = ensure_ok(
-        self.editor.splice_children(self.root, boundary..boundary, [moved]),
-        "a generated same-parent move must splice",
-      )?;
-      ensure(outcome.detached().is_empty(), "a generated same-parent move must detach nothing")?;
-      *self.expected_ids = reference_move(self.expected_ids, source_index, boundary)?;
-      *self.expected_texts = reference_move(self.expected_texts, source_index, boundary)?;
-      Ok(())
+      let reordered_ids = reference_move(self.expected_ids, source_index, boundary)?;
+      let reordered_texts = reference_move(self.expected_texts, source_index, boundary)?;
+      let transition = EditTransition {
+        detachment:        None,
+        splice:            self.editor.splice_children(self.root, boundary..boundary, [moved]),
+        expected_detached: Vec::new(),
+      }
+      .validate("a generated same-parent move must succeed and detach nothing")?;
+      *self.expected_ids = reordered_ids;
+      *self.expected_texts = reordered_texts;
+      Ok(transition)
     }
 
     /// Replace one attached token with a newly imported token.
-    fn replace(&mut self, selector: usize, inserted_text: String) -> Result<(), TestFailure> {
+    fn replace(&mut self, selector: usize, inserted_text: String) -> Result<EditTransition, TestError> {
       let replaced_index = bounded_index(selector, self.expected_ids.len())?;
       let range_end = ensure_some(
         replaced_index.checked_add(1),
@@ -2018,59 +2259,55 @@ mod tests {
         self.editor.import_green(GreenElement::from(token(&inserted_text)?)),
         "a generated replacement token must import",
       )?;
-      let outcome = ensure_ok(
-        self
+      let transition = EditTransition {
+        detachment:        None,
+        splice:            self
           .editor
           .splice_children(self.root, replaced_index..range_end, [insertion.clone()]),
-        "a generated replacement must splice",
-      )?;
-      ensure(
-        outcome.detached() == std::slice::from_ref(&replaced),
-        "a generated replacement must return exactly its old component",
-      )?;
-      *ensure_some(
-        self.expected_ids.get_mut(replaced_index),
-        "the generated identity replacement position must exist",
-      )? = insertion;
-      *ensure_some(
-        self.expected_texts.get_mut(replaced_index),
-        "the generated text replacement position must exist",
-      )? = inserted_text;
-      Ok(())
+        expected_detached: vec![replaced],
+      }
+      .validate("a generated replacement must return exactly its old component")?;
+      *self.expected_ids = reference_insert(&reference_remove(self.expected_ids, replaced_index), replaced_index, insertion);
+      *self.expected_texts = reference_insert(
+        &reference_remove(self.expected_texts, replaced_index),
+        replaced_index,
+        inserted_text,
+      );
+      Ok(transition)
     }
 
     /// Detach one token and reinsert its stable ID at another boundary.
-    fn detach_and_reinsert(&mut self, source_selector: usize, boundary_selector: usize) -> Result<(), TestFailure> {
+    fn detach_and_reinsert(&mut self, source_selector: usize, boundary_selector: usize) -> Result<EditTransition, TestError> {
       let detached_index = bounded_index(source_selector, self.expected_ids.len())?;
       let detached = ensure_some(
         self.expected_ids.get(detached_index).cloned(),
         "the generated detached ID must exist",
       )?;
-      ensure(
-        ensure_ok(self.editor.detach(&detached), "a generated attached element must detach")?,
-        "a generated detach must report a state change",
-      )?;
-      let remaining_ids = reference_remove(self.expected_ids, detached_index);
-      let remaining_texts = reference_remove(self.expected_texts, detached_index);
       let detached_text = ensure_some(
         self.expected_texts.get(detached_index).cloned(),
         "the generated detached text must exist",
       )?;
+      let remaining_ids = reference_remove(self.expected_ids, detached_index);
+      let remaining_texts = reference_remove(self.expected_texts, detached_index);
       let boundary_bound = ensure_some(
         remaining_ids.len().checked_add(1),
         "the bounded detached sequence must admit a reinsertion boundary",
       )?;
       let boundary = bounded_index(boundary_selector, boundary_bound)?;
-      let outcome = ensure_ok(
-        self.editor.splice_children(self.root, boundary..boundary, [detached.clone()]),
-        "a generated detached component must reinsert",
-      )?;
-      ensure(outcome.detached().is_empty(), "generated reinsertion must detach nothing else")?;
+      let transition = EditTransition {
+        detachment:        Some(self.editor.detach(&detached)),
+        splice:            self.editor.splice_children(self.root, boundary..boundary, [detached.clone()]),
+        expected_detached: Vec::new(),
+      }
+      .validate("generated detachment must change state and reinsertion must detach nothing else")?;
       *self.expected_ids = reference_insert(&remaining_ids, boundary, detached);
       *self.expected_texts = reference_insert(&remaining_texts, boundary, detached_text);
-      Ok(())
+      Ok(transition)
     }
   }
+
+  /// Generated operation tag, source selector, boundary selector, and new token text.
+  type GeneratedCommand = (u8, usize, usize, String);
 
   /// Apply one valid generated command through its behavior-specific model transition.
   fn apply_valid_command(
@@ -2078,8 +2315,8 @@ mod tests {
     root: &EditorNodeId,
     expected_ids: &mut Vec<EditorElementId>,
     expected_texts: &mut Vec<String>,
-    generated: (u8, usize, usize, String),
-  ) -> Result<(), TestFailure> {
+    generated: GeneratedCommand,
+  ) -> Result<EditTransition, TestError> {
     let (command, first_selector, second_selector, inserted_text) = generated;
     let mut model = FlatEditModel {
       editor,
@@ -2095,8 +2332,87 @@ mod tests {
     }
   }
 
+  /// Live generated editor, accepted transitions, and unexecuted commands.
+  #[derive(Debug)]
+  struct SequenceProgress {
+    /// Immutable source retained across every edit.
+    source:         SyntaxNode,
+    /// Original source text before the model changes.
+    original_text:  String,
+    /// Editor retained even when a command or observation fails.
+    editor:         SyntaxEditor,
+    /// Stable edited root.
+    root:           EditorNodeId,
+    /// Independent identity order.
+    expected_ids:   Vec<EditorElementId>,
+    /// Independent text order.
+    expected_texts: Vec<String>,
+    /// Completed native mutation outcomes.
+    transitions:    Vec<EditTransition>,
+    /// Commands not yet executed when a failure occurs.
+    remaining:      std::vec::IntoIter<GeneratedCommand>,
+  }
+
+  impl SequenceProgress {
+    /// Execute the remaining commands and return the complete final metadata check.
+    fn run(&mut self) -> Result<FlatModelObservation, TestError> {
+      self.expected_ids = ensure_ok(
+        self.editor.children(&self.root),
+        "the generated initial child sequence must resolve",
+      )?;
+      for command in self.remaining.by_ref() {
+        self.transitions.push(apply_valid_command(
+          &mut self.editor, &self.root, &mut self.expected_ids, &mut self.expected_texts, command,
+        )?);
+      }
+      validate_flat_model(&self.editor, &self.root, &self.expected_ids, &self.expected_texts)
+    }
+  }
+
+  /// Complete accepted sequence evidence, including immutable source and completion result.
+  #[derive(Debug)]
+  struct SequenceObservation {
+    /// Original immutable syntax tree.
+    source:         SyntaxNode,
+    /// Expected immutable source text.
+    original_text:  String,
+    /// Native editor completion, including an unexpected error.
+    completion:     Result<SyntaxNode, EditError>,
+    /// Independent final token text.
+    expected_texts: Vec<String>,
+    /// Accepted mutation outcomes.
+    transitions:    Vec<EditTransition>,
+    /// Complete checked final metadata.
+    model:          FlatModelObservation,
+    /// Unexecuted commands, empty only after a complete run.
+    remaining:      std::vec::IntoIter<GeneratedCommand>,
+  }
+
+  /// Native fixture, partial-run, and final-comparison failures for one sequence.
+  #[derive(Debug, thiserror::Error)]
+  enum SequenceFailure {
+    /// The initial immutable fixture could not be built.
+    #[error(transparent)]
+    Fixture(#[from] ResultFailure<GreenError>),
+    /// A command or metadata check failed after retaining all reached state.
+    #[error("generated sequence failed: {cause}")]
+    Progress {
+      /// Editor, reference model, successful transitions, and native remaining iterator.
+      progress: Box<SequenceProgress>,
+      /// Original typed assertion or fixture failure.
+      #[source]
+      cause:    Box<TestError>,
+    },
+    /// The complete final state violated the text or completion contract.
+    #[error(transparent)]
+    Completion(#[from] Box<PredicateFailure<SequenceObservation>>),
+  }
+
+  /// Generated initial token text and the operation sequence to execute.
+  type SequenceInput = (Vec<String>, Vec<GeneratedCommand>);
+
   #[test]
-  fn valid_edit_sequences_match_an_independent_plain_tree_model() -> Result<(), TestFailure> {
+  fn valid_edit_sequences_match_an_independent_plain_tree_model() -> Result<(), ValidSequenceFailure> {
     let strategy = (
       strategy_vec("[a-z]{1,3}", 1..7),
       strategy_vec((0_u8..4, 0_usize..32, 0_usize..32, "[a-z]{1,3}"), 1..12),
@@ -2104,37 +2420,64 @@ mod tests {
     ensure_property(
       &strategy,
       "bounded valid edit sequences match a plain ordering and metadata model",
-      |(texts, commands)| {
+      |(texts, commands)| -> Result<SequenceObservation, SequenceFailure> {
         let source = flat_root(&texts)?;
-        let mut editor = SyntaxEditor::new(&source);
-        let root = editor.root_id();
-        let mut expected_ids = ensure_ok(editor.children(&root), "the generated initial child sequence must resolve")?;
-        let mut expected_texts = texts.clone();
-
-        for command in commands {
-          apply_valid_command(&mut editor, &root, &mut expected_ids, &mut expected_texts, command)?;
-        }
-
-        validate_flat_model(&editor, &root, &expected_ids, &expected_texts)?;
-        let completed = ensure_ok(editor.into_syntax(&root), "the generated edited root must complete")?;
-        let expected = expected_texts.concat();
-        ensure_eq(
-          &completed.to_string(),
-          &expected,
-          "generated editor completion must match the independent plain-tree text",
-        )?;
-        ensure_eq(&source.to_string(), &texts.concat(), "the generated source must remain immutable")
+        let editor = SyntaxEditor::new(&source);
+        let mut progress = SequenceProgress {
+          source,
+          original_text: texts.concat(),
+          root: editor.root_id(),
+          editor,
+          expected_ids: Vec::new(),
+          expected_texts: texts,
+          transitions: Vec::new(),
+          remaining: commands.into_iter(),
+        };
+        let model = match progress.run() {
+          Ok(model) => model,
+          Err(cause) => {
+            return Err(SequenceFailure::Progress {
+              progress: Box::new(progress),
+              cause:    Box::new(cause),
+            });
+          }
+        };
+        ensure_that(
+          SequenceObservation {
+            source: progress.source,
+            original_text: progress.original_text,
+            completion: progress.editor.into_syntax(&progress.root),
+            expected_texts: progress.expected_texts,
+            transitions: progress.transitions,
+            model,
+            remaining: progress.remaining,
+          },
+          "generated completion must match the model and retain the unchanged source",
+          |observation| {
+            observation.source.to_string() == observation.original_text
+              && observation
+                .completion
+                .as_ref()
+                .is_ok_and(|completed| completed.to_string() == observation.expected_texts.concat())
+              && observation.remaining.as_slice().is_empty()
+              && observation.model.texts == observation.expected_texts
+              && !observation.transitions.is_empty()
+          },
+        )
+        .map_err(Box::new)
+        .map_err(SequenceFailure::from)
       },
     )
+    .map(drop)
   }
 
   #[test]
-  fn invalid_generated_edits_preserve_the_complete_editor_model() -> Result<(), TestFailure> {
+  fn invalid_generated_edits_preserve_the_complete_editor_model() -> Result<(), InvalidSequenceFailure> {
     let strategy = (strategy_vec("[a-z]{1,3}", 1..7), 0_u8..5);
     ensure_property(
       &strategy,
       "invalid ranges, duplicates, foreign IDs, and cycles preserve complete editor state",
-      |(texts, invalid_case)| {
+      |(texts, invalid_case)| -> Result<RejectionObservation, TestError> {
         let source = flat_root(&texts)?;
         let mut editor = SyntaxEditor::new(&source);
         let root = editor.root_id();
@@ -2142,19 +2485,17 @@ mod tests {
         let first = ensure_some(children.first().cloned(), "the invalid-model first child must exist")?;
         let mut observed_ids = vec![EditorElementId::Node(root.clone())];
         observed_ids.extend(children.clone());
-        let before = observe(&editor, &observed_ids)?;
+        let before = observe(&editor, &observed_ids);
 
         let (actual, expected) = match invalid_case {
           0 => (
-            editor
-              .splice_children(
-                &root,
-                std::ops::Range {
-                  start: 1, end: 0
-                },
-                std::iter::empty(),
-              )
-              .map(|_| ()),
+            editor.splice_children(
+              &root,
+              std::ops::Range {
+                start: 1, end: 0
+              },
+              std::iter::empty(),
+            ),
             EditError::InvalidChildRange {
               start:       1,
               end:         0,
@@ -2167,7 +2508,7 @@ mod tests {
               "the bounded invalid range end must remain representable",
             )?;
             (
-              editor.splice_children(&root, 0..end, std::iter::empty()).map(|_| ()),
+              editor.splice_children(&root, 0..end, std::iter::empty()),
               EditError::InvalidChildRange {
                 start: 0,
                 end,
@@ -2176,7 +2517,7 @@ mod tests {
             )
           }
           2 => (
-            editor.splice_children(&root, 0..0, [first.clone(), first]).map(|_| ()),
+            editor.splice_children(&root, 0..0, [first.clone(), first]),
             EditError::DuplicateInsertion {
               first_position:     0,
               duplicate_position: 1,
@@ -2194,21 +2535,28 @@ mod tests {
               .cloned(),
               "the generated foreign ID must exist",
             )?;
-            (editor.splice_children(&root, 0..0, [foreign]).map(|_| ()), EditError::ForeignId)
+            (editor.splice_children(&root, 0..0, [foreign]), EditError::ForeignId)
           }
           _ => (
-            editor
-              .splice_children(&root, 0..0, [EditorElementId::Node(root.clone())])
-              .map(|_| ()),
+            editor.splice_children(&root, 0..0, [EditorElementId::Node(root.clone())]),
             EditError::Cycle,
           ),
         };
-        let after = observe(&editor, &observed_ids)?;
-        ensure(
-          (actual, after) == (Err(expected), before),
+        let after = observe(&editor, &observed_ids);
+        ensure_that(
+          RejectionObservation {
+            actual,
+            expected,
+            before,
+            after,
+          },
           "every generated invalid edit must return its exact error and roll back every observable field",
+          |observation| observation.actual.as_ref().err() == Some(&observation.expected) && observation.before == observation.after,
         )
+        .map_err(Box::new)
+        .map_err(TestError::from)
       },
     )
+    .map(drop)
   }
 }

@@ -405,12 +405,50 @@ fn lex(text: &str) -> Vec<(SyntaxKind, String)> {
 
 #[cfg(test)]
 mod tests {
+  /// Native fixture and assertion failures for this module.
+  #[derive(Debug, thiserror::Error)]
+  enum TestError {
+    /// Native parser or evaluator fixture failure.
+    #[error(transparent)]
+    Build(#[from] ResultFailure<rowan::BuildError>),
+    /// Native node assertion or fixture failure.
+    #[error(transparent)]
+    Node(#[from] OptionFailure<rowan::SyntaxNode<Lang>>),
+    /// Native token assertion or fixture failure.
+    #[error(transparent)]
+    Token(#[from] OptionFailure<rowan::SyntaxToken<Lang>>),
+    /// Native text assertion or fixture failure.
+    #[error(transparent)]
+    Text(#[from] ComparisonFailure<String, String>),
+    /// Native kind assertion or fixture failure.
+    #[error(transparent)]
+    Kind(#[from] ComparisonFailure<SyntaxKind, SyntaxKind>),
+    /// Native count assertion or fixture failure.
+    #[error(transparent)]
+    Count(#[from] ComparisonFailure<usize, usize>),
+    /// Native parse errors assertion or fixture failure.
+    #[error(transparent)]
+    ParseErrors(#[from] ComparisonFailure<Vec<ParseError>, [ParseError; 2]>),
+    /// Native values assertion or fixture failure.
+    #[error(transparent)]
+    Values(#[from] ComparisonFailure<Vec<Option<i64>>, [Option<i64>; 5]>),
+    /// Native invalid values assertion or fixture failure.
+    #[error(transparent)]
+    InvalidValues(#[from] ComparisonFailure<Vec<Option<i64>>, [Option<i64>; 3]>),
+    /// Native errors assertion or fixture failure.
+    #[error(transparent)]
+    Errors(#[from] PredicateFailure<Vec<ParseError>>),
+  }
+
   use rowan::NodeOrToken;
-  use strict_test_support::TestFailure;
-  use strict_test_support::ensure;
+  use strict_test_support::ComparisonFailure;
+  use strict_test_support::OptionFailure;
+  use strict_test_support::PredicateFailure;
+  use strict_test_support::ResultFailure;
   use strict_test_support::ensure_eq;
   use strict_test_support::ensure_ok;
   use strict_test_support::ensure_some;
+  use strict_test_support::ensure_that;
 
   use super::Lang;
   use super::ParseError;
@@ -420,22 +458,22 @@ mod tests {
   use super::parse;
 
   #[test]
-  fn parser_builds_lossless_nested_tree_without_errors() -> Result<(), TestFailure> {
+  fn parser_builds_lossless_nested_tree_without_errors() -> Result<(), TestError> {
     let text = "(+ (* 15 2) 62)";
     let parsed = ensure_ok(parse(text), "balanced input must build")?;
-    ensure(parsed.errors().is_empty(), "balanced input must not produce parse errors")?;
-    let root = parsed.syntax();
-    ensure(root.kind() == SyntaxKind::Root, "the parsed syntax must have a Root node")?;
-    ensure_eq(&root.to_string(), &text.to_owned(), "the parsed tree must remain lossless")?;
-    ensure_eq(
-      &format!("{:?}", root),
-      &"Root@0..15".to_owned(),
-      "the root range must span the input",
+    ensure_that(
+      parsed.errors().to_owned(),
+      "balanced input must not produce parse errors",
+      |subject| subject.is_empty(),
     )?;
-    ensure_eq(&root.children().count(), &1, "the root must contain one top-level list")?;
+    let root = parsed.syntax();
+    ensure_eq(root.kind(), SyntaxKind::Root, "the parsed syntax must have a Root node")?;
+    ensure_eq(root.to_string(), text.to_owned(), "the parsed tree must remain lossless")?;
+    ensure_eq(format!("{:?}", root), "Root@0..15".to_owned(), "the root range must span the input")?;
+    ensure_eq(root.children().count(), 1, "the root must contain one top-level list")?;
 
     let list = ensure_some(root.children().next(), "the root must contain its list")?;
-    ensure(list.kind() == SyntaxKind::List, "the top-level child must be a List")?;
+    ensure_eq(list.kind(), SyntaxKind::List, "the top-level child must be a List")?;
     let children = list
       .children_with_tokens()
       .map(|child| {
@@ -448,71 +486,84 @@ mod tests {
       "LeftParen@0..1|", "Atom@1..2|", "Whitespace@2..3|", "List@3..11|", "Whitespace@11..12|", "Atom@12..14|", "RightParen@14..15",
     );
     ensure_eq(
-      &children,
-      &expected.to_owned(),
+      children.to_owned(),
+      expected.to_owned(),
       "the list must preserve token kinds, node kinds, ranges, whitespace, and source order",
     )
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   #[test]
-  fn parser_recovers_from_unbalanced_parentheses() -> Result<(), TestFailure> {
+  fn parser_recovers_from_unbalanced_parentheses() -> Result<(), TestError> {
     let parsed = ensure_ok(parse(") ("), "unbalanced input must still build")?;
-    ensure(
-      parsed.errors() == [ParseError::UnmatchedRightParen, ParseError::MissingRightParen],
+    ensure_eq(
+      parsed.errors().to_owned(),
+      [ParseError::UnmatchedRightParen, ParseError::MissingRightParen],
       "unbalanced parentheses must produce ordered typed errors",
     )?;
     let root = parsed.syntax();
-    ensure_eq(&root.to_string(), &") (".to_owned(), "recovery must preserve every source byte")?;
+    ensure_eq(root.to_string(), ") (".to_owned(), "recovery must preserve every source byte")?;
 
     let mut recovered_nodes = root.children();
     let unmatched = ensure_some(recovered_nodes.next(), "recovery must retain the unmatched right parenthesis")?;
-    ensure(
-      unmatched.kind() == SyntaxKind::Error,
+    ensure_eq(
+      unmatched.kind(),
+      SyntaxKind::Error,
       "the unmatched right parenthesis must be under Error",
     )?;
     let unmatched_token = ensure_some(
       unmatched.children_with_tokens().next().and_then(NodeOrToken::into_token),
       "the Error node must retain the right-parenthesis token",
     )?;
-    ensure(
-      unmatched_token.kind() == SyntaxKind::RightParen,
+    ensure_eq(
+      unmatched_token.kind(),
+      SyntaxKind::RightParen,
       "the unmatched token must preserve RightParen kind",
     )?;
 
     let unterminated = ensure_some(recovered_nodes.next(), "recovery must retain the unterminated list")?;
-    ensure(
-      unterminated.kind() == SyntaxKind::List,
+    ensure_eq(
+      unterminated.kind(),
+      SyntaxKind::List,
       "the unterminated left parenthesis must be under List",
     )?;
     let unterminated_token = ensure_some(
       unterminated.children_with_tokens().next().and_then(NodeOrToken::into_token),
       "the List node must retain the left-parenthesis token",
     )?;
-    ensure(
-      unterminated_token.kind() == SyntaxKind::LeftParen,
+    ensure_eq(
+      unterminated_token.kind(),
+      SyntaxKind::LeftParen,
       "the unterminated token must preserve LeftParen kind",
     )
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   #[test]
-  fn evaluator_distinguishes_values_and_invalid_expressions() -> Result<(), TestFailure> {
+  fn evaluator_distinguishes_values_and_invalid_expressions() -> Result<(), TestError> {
     let results = ensure_ok(evaluate(super::EXAMPLE_SEXPS), "example expressions must build")?;
-    ensure(
-      results == [Some(92), Some(92), None, None, Some(92)],
+    ensure_eq(
+      results.to_owned(),
+      [Some(92), Some(92), None, None, Some(92)],
       "evaluation must distinguish arithmetic values from division-by-zero and non-number failures",
     )?;
     let invalid = ensure_ok(
       evaluate("(+ 9223372036854775807 1)\n(% 1 2)\n(/ -9223372036854775808 -1)"),
       "overflow and invalid-operator syntax must still build",
     )?;
-    ensure(
-      invalid == [None, None, None],
+    ensure_eq(
+      invalid.to_owned(),
+      [None, None, None],
       "checked addition, invalid operators, and checked division overflow must all return None",
     )
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   #[test]
-  fn language_maps_unknown_raw_kinds_to_error() -> Result<(), TestFailure> {
-    super::language_support::verify_language::<Lang>()
+  fn language_maps_unknown_raw_kinds_to_error() -> Result<(), PredicateFailure<Vec<(SyntaxKind, SyntaxKind)>>> {
+    super::language_support::verify_language::<Lang>().map(drop)
   }
 }

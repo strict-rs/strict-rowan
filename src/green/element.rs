@@ -85,10 +85,40 @@ impl GreenElementRef<'_> {
 
 #[cfg(test)]
 mod tests {
-  use strict_test_support::TestFailure;
-  use strict_test_support::ensure;
+  /// Native fixture and assertion failures for this module.
+  #[derive(Debug, thiserror::Error)]
+  enum TestError {
+    /// Native owners whose borrowed conversions changed variant.
+    #[error(transparent)]
+    BorrowedVariants(#[from] PredicateFailure<(GreenNode, GreenToken)>),
+    /// Native green assertion or fixture failure.
+    #[error(transparent)]
+    Green(#[from] ResultFailure<crate::GreenError>),
+    /// Native kind assertion or fixture failure.
+    #[error(transparent)]
+    Kind(#[from] ComparisonFailure<SyntaxKind, SyntaxKind>),
+    /// Native length assertion or fixture failure.
+    #[error(transparent)]
+    Length(#[from] ComparisonFailure<crate::TextSize, crate::TextSize>),
+    /// Native shared element assertion or fixture failure.
+    #[error(transparent)]
+    SharedElement(#[from] PredicateFailure<(crate::GreenElement, crate::GreenElement)>),
+    /// Native shared token assertion or fixture failure.
+    #[error(transparent)]
+    SharedToken(#[from] PredicateFailure<(GreenToken, GreenToken)>),
+    /// Native token assertion or fixture failure.
+    #[error(transparent)]
+    Token(#[from] OptionFailure<GreenToken>),
+  }
+
+  use strict_test_support::ComparisonFailure;
+  use strict_test_support::OptionFailure;
+  use strict_test_support::PredicateFailure;
+  use strict_test_support::ResultFailure;
+  use strict_test_support::ensure_eq;
   use strict_test_support::ensure_ok;
   use strict_test_support::ensure_some;
+  use strict_test_support::ensure_that;
 
   use crate::GreenElement;
   use crate::GreenElementRef;
@@ -99,7 +129,7 @@ mod tests {
   use crate::TextSize;
 
   #[test]
-  fn owned_and_borrowed_elements_preserve_variant_metadata_and_identity() -> Result<(), TestFailure> {
+  fn owned_and_borrowed_elements_preserve_variant_metadata_and_identity() -> Result<(), TestError> {
     let token = ensure_ok(GreenToken::new(SyntaxKind(1), "text"), "the element token fixture must allocate")?;
     let node = ensure_ok(
       GreenNode::new(SyntaxKind(2), [GreenElement::from(token.clone())]),
@@ -108,49 +138,61 @@ mod tests {
     let owned_node = GreenElement::from(node.clone());
     let owned_token = GreenElement::from(token.clone());
 
-    ensure(owned_node.kind() == SyntaxKind(2), "owned node metadata must retain its kind")?;
-    ensure(
-      owned_node.text_len() == TextSize::from(4),
+    ensure_eq(owned_node.kind(), SyntaxKind(2), "owned node metadata must retain its kind")?;
+    ensure_eq(
+      owned_node.text_len(),
+      TextSize::from(4),
       "owned node metadata must retain its aggregate byte length",
     )?;
-    ensure(owned_token.kind() == SyntaxKind(1), "owned token metadata must retain its kind")?;
-    ensure(
-      owned_token.text_len() == TextSize::from(4),
+    ensure_eq(owned_token.kind(), SyntaxKind(1), "owned token metadata must retain its kind")?;
+    ensure_eq(
+      owned_token.text_len(),
+      TextSize::from(4),
       "owned token metadata must retain its byte length",
     )?;
-    ensure(
-      !owned_node.ptr_eq(&owned_token),
+    ensure_that(
+      (owned_node.to_owned(), owned_token.to_owned()),
       "allocation identity must never cross node and token variants",
+      |(left, right)| !left.ptr_eq(right),
     )?;
 
     let borrowed_node = GreenElementRef::from(&node);
-    ensure(borrowed_node.kind() == SyntaxKind(2), "borrowed node metadata must retain its kind")?;
-    ensure(
-      borrowed_node.text_len() == TextSize::from(4),
+    ensure_eq(borrowed_node.kind(), SyntaxKind(2), "borrowed node metadata must retain its kind")?;
+    ensure_eq(
+      borrowed_node.text_len(),
+      TextSize::from(4),
       "borrowed node metadata must retain its byte length",
     )?;
-    ensure(
-      borrowed_node.to_owned().ptr_eq(&owned_node),
+    ensure_that(
+      (borrowed_node.to_owned(), owned_node.to_owned()),
       "owning a borrowed node must clone its shared handle",
+      |(left, right)| left.ptr_eq(right),
     )?;
 
     let borrowed_token = GreenElementRef::from(&token);
-    ensure(
-      borrowed_token.kind() == SyntaxKind(1),
-      "borrowed token metadata must retain its kind",
-    )?;
-    ensure(
-      borrowed_token.text_len() == TextSize::from(4),
+    ensure_eq(borrowed_token.kind(), SyntaxKind(1), "borrowed token metadata must retain its kind")?;
+    ensure_eq(
+      borrowed_token.text_len(),
+      TextSize::from(4),
       "borrowed token metadata must retain its byte length",
     )?;
     let cloned_token = ensure_some(
       borrowed_token.to_owned().into_token(),
       "owning a borrowed token must preserve the token variant",
     )?;
-    ensure(cloned_token.ptr_eq(&token), "owning a borrowed token must clone its shared handle")?;
-    ensure(
-      matches!(borrowed_node, NodeOrToken::Node(_)) && matches!(borrowed_token, NodeOrToken::Token(_)),
+    ensure_that(
+      (cloned_token.to_owned(), token.to_owned()),
+      "owning a borrowed token must clone its shared handle",
+      |(left, right)| left.ptr_eq(right),
+    )?;
+    ensure_that(
+      (node, token),
       "borrowed conversion must preserve both discriminants",
+      |(node, token)| {
+        matches!(GreenElementRef::from(node), NodeOrToken::Node(_)) && matches!(GreenElementRef::from(token), NodeOrToken::Token(_))
+      },
     )
+    .map(drop)
+    .map_err(TestError::from)
   }
 }

@@ -322,25 +322,61 @@ impl Default for GreenNodeBuilder<'static> {
 
 #[cfg(test)]
 mod tests {
+  /// Native build step result retained on both sides of a comparison.
+  type BuildStepResult = Result<(), BuildError>;
+  /// Native completion result retained on both sides of a comparison.
+  type CompletionResult = Result<GreenNode, BuildError>;
+
+  /// Native fixture and assertion failures for this module.
+  #[derive(Debug, thiserror::Error)]
+  enum TestError {
+    /// Native condition assertion or fixture failure.
+    #[error(transparent)]
+    Condition(#[from] ConditionFailure),
+    /// Native build assertion or fixture failure.
+    #[error(transparent)]
+    Build(#[from] ResultFailure<BuildError>),
+    /// Native text assertion or fixture failure.
+    #[error(transparent)]
+    Text(#[from] ComparisonFailure<String, String>),
+    /// Native build step assertion or fixture failure.
+    #[error(transparent)]
+    BuildStep(#[from] ComparisonFailure<BuildStepResult, BuildStepResult>),
+    /// Native completed assertion or fixture failure.
+    #[error(transparent)]
+    Completed(#[from] ComparisonFailure<CompletionResult, CompletionResult>),
+    /// Native shared assertion or fixture failure.
+    #[error(transparent)]
+    Shared(#[from] PredicateFailure<(GreenNode, GreenNode)>),
+    /// Native text predicate assertion or fixture failure.
+    #[error(transparent)]
+    TextPredicate(#[from] PredicateFailure<String>),
+  }
+
   use std::collections::HashSet;
 
-  use strict_test_support::TestFailure;
+  use strict_test_support::ComparisonFailure;
+  use strict_test_support::ConditionFailure;
+  use strict_test_support::PredicateFailure;
+  use strict_test_support::ResultFailure;
   use strict_test_support::ensure;
   use strict_test_support::ensure_eq;
   use strict_test_support::ensure_ok;
+  use strict_test_support::ensure_that;
 
   use super::BuildError;
   use super::GreenNodeBuilder;
+  use crate::GreenNode;
   use crate::NodeCache;
   use crate::SyntaxKind;
 
   /// Append one token through the public builder protocol.
-  fn append(builder: &mut GreenNodeBuilder<'_>, text: &str) -> Result<(), TestFailure> {
+  fn append(builder: &mut GreenNodeBuilder<'_>, text: &str) -> Result<(), ResultFailure<BuildError>> {
     ensure_ok(builder.token(SyntaxKind(1), text), "the builder token must succeed")
   }
 
   /// Build the same one-token root against an optionally shared cache.
-  fn build_with_cache(cache: &mut NodeCache) -> Result<crate::GreenNode, TestFailure> {
+  fn build_with_cache(cache: &mut NodeCache) -> Result<crate::GreenNode, ResultFailure<BuildError>> {
     let mut builder = GreenNodeBuilder::with_cache(cache);
     builder.start_node(SyntaxKind(0));
     append(&mut builder, "value")?;
@@ -349,7 +385,7 @@ mod tests {
   }
 
   #[test]
-  fn builder_constructs_balanced_trees_and_reuses_checkpoints() -> Result<(), TestFailure> {
+  fn builder_constructs_balanced_trees_and_reuses_checkpoints() -> Result<(), TestError> {
     let mut builder = GreenNodeBuilder::new();
     builder.start_node(SyntaxKind(0));
     let checkpoint = builder.checkpoint();
@@ -369,56 +405,63 @@ mod tests {
     ensure_ok(builder.finish_node(), "the second checkpoint wrapper must finish")?;
     ensure_ok(builder.finish_node(), "the root frame must finish")?;
     let root = ensure_ok(builder.finish(), "the balanced builder must produce one root")?;
-    ensure_eq(
-      &root.to_string(),
-      &"ab".to_owned(),
-      "checkpoint wrapping must preserve lossless text",
-    )?;
+    ensure_eq(root.to_string(), "ab".to_owned(), "checkpoint wrapping must preserve lossless text")?;
 
     let mut checkpoints = HashSet::new();
     ensure(checkpoints.insert(checkpoint.clone()), "a checkpoint must be hashable")?;
     ensure(!checkpoints.insert(checkpoint), "cloned checkpoints must compare equal")
+      .map(drop)
+      .map_err(TestError::from)
   }
 
   #[test]
-  fn borrowed_cache_reuses_complete_green_allocations() -> Result<(), TestFailure> {
+  fn borrowed_cache_reuses_complete_green_allocations() -> Result<(), TestError> {
     let mut cache = NodeCache::default();
     let first = build_with_cache(&mut cache)?;
     let second = build_with_cache(&mut cache)?;
-    ensure(
-      first.ptr_eq(&second),
+    ensure_that(
+      (first.to_owned(), second.to_owned()),
       "builders borrowing the same cache must reuse an equal small root allocation",
+      |(left, right)| left.ptr_eq(right),
     )
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   #[test]
-  fn builder_debug_distinguishes_owned_and_borrowed_cache_state() -> Result<(), TestFailure> {
+  fn builder_debug_distinguishes_owned_and_borrowed_cache_state() -> Result<(), TestError> {
     let owned = GreenNodeBuilder::default();
     let owned_debug = format!("{owned:?}");
-    ensure(
-      owned_debug.contains("cache: Owned(NodeCache)"),
+    ensure_that(
+      owned_debug.to_owned(),
       "default construction must expose its private owned-cache mode in diagnostics",
+      |subject| subject.contains("cache: Owned(NodeCache)"),
     )?;
-    ensure(
-      format!("{:?}", owned.checkpoint()).contains("child_index: 0"),
+    ensure_that(
+      format!("{:?}", owned.checkpoint()),
       "checkpoint diagnostics must expose the stable child position without exposing identities",
+      |subject| subject.contains("child_index: 0"),
     )?;
 
     let mut cache = NodeCache::default();
     let borrowed = GreenNodeBuilder::with_cache(&mut cache);
-    ensure(
-      format!("{borrowed:?}").contains("cache: Borrowed(NodeCache)"),
+    ensure_that(
+      format!("{borrowed:?}"),
       "borrowed construction must expose its distinct cache ownership mode in diagnostics",
+      |subject| subject.contains("cache: Borrowed(NodeCache)"),
     )
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   #[test]
-  fn checkpoint_validation_is_ordered_and_rejected_calls_preserve_state() -> Result<(), TestFailure> {
+  fn checkpoint_validation_is_ordered_and_rejected_calls_preserve_state() -> Result<(), TestError> {
     let foreign = GreenNodeBuilder::new().checkpoint();
     let mut builder = GreenNodeBuilder::new();
     builder.start_node(SyntaxKind(0));
-    ensure(
-      builder.start_node_at(&foreign, SyntaxKind(9)) == Err(BuildError::ForeignCheckpoint),
+    let foreign_checkpoint = ensure_eq(
+      builder.start_node_at(&foreign, SyntaxKind(9)),
+      Err(BuildError::ForeignCheckpoint),
       "builder ownership must be validated before frame state",
     )?;
 
@@ -428,8 +471,9 @@ mod tests {
     append(&mut builder, "c")?;
     let late = builder.checkpoint();
     builder.start_node(SyntaxKind(2));
-    ensure(
-      builder.start_node_at(&early, SyntaxKind(9)) == Err(BuildError::StaleCheckpoint),
+    let stale_checkpoint = ensure_eq(
+      builder.start_node_at(&early, SyntaxKind(9)),
+      Err(BuildError::StaleCheckpoint),
       "a checkpoint must be stale while a different frame is current",
     )?;
     ensure_ok(builder.finish_node(), "the unchanged nested frame must still finish")?;
@@ -438,28 +482,33 @@ mod tests {
       "the checkpoint must revive after balanced work returns to its frame",
     )?;
     ensure_ok(builder.finish_node(), "the shrinking wrapper must finish")?;
-    ensure(
-      builder.start_node_at(&late, SyntaxKind(9))
-        == Err(BuildError::CheckpointOutOfBounds {
-          index:       3,
-          child_count: 1,
-        }),
+    let out_of_bounds_checkpoint = ensure_eq(
+      builder.start_node_at(&late, SyntaxKind(9)),
+      Err(BuildError::CheckpointOutOfBounds {
+        index:       3,
+        child_count: 1,
+      }),
       "a same-frame checkpoint beyond the current child count must be rejected",
     )?;
     ensure_ok(builder.finish_node(), "a rejected checkpoint must leave the root finishable")?;
     let root = ensure_ok(builder.finish(), "the builder must remain usable after every rejection")?;
-    ensure_eq(&root.to_string(), &"abc".to_owned(), "rejected calls must not alter completed text")?;
-    ensure(
-      GreenNodeBuilder::new().start_node_at(&late, SyntaxKind(9)) == Err(BuildError::ForeignCheckpoint),
+    ensure_eq(root.to_string(), "abc".to_owned(), "rejected calls must not alter completed text")?;
+    ensure_eq(
+      GreenNodeBuilder::new().start_node_at(&late, SyntaxKind(9)),
+      Err(BuildError::ForeignCheckpoint),
       "a closed-frame checkpoint remains foreign to another builder",
     )
+    .map(|final_check| (foreign_checkpoint, stale_checkpoint, out_of_bounds_checkpoint, final_check))
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   #[test]
-  fn finish_reports_protocol_failures_in_locked_precedence() -> Result<(), TestFailure> {
+  fn finish_reports_protocol_failures_in_locked_precedence() -> Result<(), TestError> {
     let mut no_open = GreenNodeBuilder::new();
-    ensure(
-      no_open.finish_node() == Err(BuildError::NoOpenNode),
+    let permanent_root = ensure_eq(
+      no_open.finish_node(),
+      Err(BuildError::NoOpenNode),
       "finishing the permanent root frame must be rejected",
     )?;
     no_open.start_node(SyntaxKind(0));
@@ -468,18 +517,18 @@ mod tests {
 
     let mut unclosed = GreenNodeBuilder::new();
     unclosed.start_node(SyntaxKind(0));
-    ensure(
-      unclosed.finish()
-        == Err(BuildError::UnclosedNodes {
-          count: 1
-        }),
+    let unclosed_frames = ensure_eq(
+      unclosed.finish(),
+      Err(BuildError::UnclosedNodes {
+        count: 1
+      }),
       "unclosed frames must be reported before root arity",
     )?;
-    ensure(
-      GreenNodeBuilder::new().finish()
-        == Err(BuildError::InvalidRootArity {
-          count: 0
-        }),
+    let empty_root = ensure_eq(
+      GreenNodeBuilder::new().finish(),
+      Err(BuildError::InvalidRootArity {
+        count: 0
+      }),
       "an empty completed builder must report zero root elements",
     )?;
 
@@ -488,19 +537,23 @@ mod tests {
       multiple.start_node(kind);
       ensure_ok(multiple.finish_node(), "each independent root node must finish")?;
     }
-    ensure(
-      multiple.finish()
-        == Err(BuildError::InvalidRootArity {
-          count: 2
-        }),
+    let multiple_roots = ensure_eq(
+      multiple.finish(),
+      Err(BuildError::InvalidRootArity {
+        count: 2
+      }),
       "multiple completed roots must report their exact arity",
     )?;
 
     let mut token_root = GreenNodeBuilder::new();
     append(&mut token_root, "token")?;
-    ensure(
-      token_root.finish() == Err(BuildError::RootMustBeNode),
+    ensure_eq(
+      token_root.finish(),
+      Err(BuildError::RootMustBeNode),
       "root kind validation must follow successful arity validation",
     )
+    .map(|final_check| (permanent_root, unclosed_frames, empty_root, multiple_roots, final_check))
+    .map(drop)
+    .map_err(TestError::from)
   }
 }

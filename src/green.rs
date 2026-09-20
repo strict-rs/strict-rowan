@@ -89,8 +89,26 @@ pub(crate) fn checked_text_add(accumulated: TextSize, next: TextSize) -> Result<
 
 #[cfg(test)]
 mod tests {
-  use strict_test_support::TestFailure;
-  use strict_test_support::ensure;
+  /// Native checked length retained on both sides of a comparison.
+  type CheckedLength = Result<TextSize, GreenError>;
+
+  /// Native fixture and assertion failures for this module.
+  #[derive(Debug, thiserror::Error)]
+  enum TestError {
+    /// Native green assertion or fixture failure.
+    #[error(transparent)]
+    Green(#[from] ResultFailure<GreenError>),
+    /// Native length assertion or fixture failure.
+    #[error(transparent)]
+    Length(#[from] ComparisonFailure<TextSize, TextSize>),
+    /// Native checked length assertion or fixture failure.
+    #[error(transparent)]
+    CheckedLength(#[from] ComparisonFailure<CheckedLength, CheckedLength>),
+  }
+
+  use strict_test_support::ComparisonFailure;
+  use strict_test_support::ResultFailure;
+  use strict_test_support::ensure_eq;
   use strict_test_support::ensure_ok;
 
   use super::GreenError;
@@ -99,34 +117,42 @@ mod tests {
   use crate::TextSize;
 
   #[test]
-  fn checked_text_helpers_accept_bounds_and_report_overflow() -> Result<(), TestFailure> {
+  fn checked_text_helpers_accept_bounds_and_report_overflow() -> Result<(), TestError> {
     let converted = ensure_ok(text_size_from_usize(3), "a small byte length must fit")?;
-    ensure(converted == TextSize::from(3), "the conversion must preserve the byte length")?;
+    ensure_eq(
+      converted.to_owned(),
+      TextSize::from(3),
+      "the conversion must preserve the byte length",
+    )?;
     let sum = ensure_ok(
       checked_text_add(TextSize::from(2), TextSize::from(3)),
       "representable text lengths must add",
     )?;
-    ensure(sum == TextSize::from(5), "checked addition must preserve the exact sum")?;
+    ensure_eq(sum.to_owned(), TextSize::from(5), "checked addition must preserve the exact sum")?;
 
-    ensure(
-      checked_text_add(TextSize::from(u32::MAX), TextSize::from(1))
-        == Err(GreenError::TextLengthOverflow {
-          accumulated: TextSize::from(u32::MAX),
-          next:        TextSize::from(1),
-        }),
+    ensure_eq(
+      checked_text_add(TextSize::from(u32::MAX), TextSize::from(1)),
+      Err(GreenError::TextLengthOverflow {
+        accumulated: TextSize::from(u32::MAX),
+        next:        TextSize::from(1),
+      }),
       "overflow must retain both operands in the typed error",
     )
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   #[cfg(target_pointer_width = "64")]
   #[test]
-  fn checked_text_conversion_rejects_lengths_above_text_size() -> Result<(), TestFailure> {
-    ensure(
-      text_size_from_usize(usize::MAX)
-        == Err(GreenError::TokenTextTooLong {
-          byte_len: usize::MAX
-        }),
+  fn checked_text_conversion_rejects_lengths_above_text_size() -> Result<(), TestError> {
+    ensure_eq(
+      text_size_from_usize(usize::MAX),
+      Err(GreenError::TokenTextTooLong {
+        byte_len: usize::MAX
+      }),
       "the production conversion helper must reject an unrepresentable byte length",
     )
+    .map(drop)
+    .map_err(TestError::from)
   }
 }

@@ -989,15 +989,126 @@ impl From<SyntaxToken> for SyntaxElement {
 
 #[cfg(test)]
 mod tests {
+  /// Native offset query retained on both sides of a comparison.
+  type OffsetQuery = Result<TokenAtOffset<SyntaxToken>, RangeError>;
+  /// Native child range query retained on both sides of a comparison.
+  type ChildRangeQuery = Result<Option<SyntaxElement>, RangeError>;
+  /// Native covering query retained on both sides of a comparison.
+  type CoveringQuery = Result<SyntaxElement, RangeError>;
+  /// Native green replacement retained on both sides of a comparison.
+  type GreenReplacement = Result<GreenNode, GreenError>;
+  /// Native traversal trace retained on both sides of a comparison.
+  type TraversalTrace = Vec<(bool, SyntaxKind)>;
+  /// Native boundary tokens retained on both sides of a comparison.
+  type BoundaryTokens = (Option<SyntaxToken>, Option<SyntaxToken>);
+
+  /// Native fixture and assertion failures for this module.
+  #[derive(Debug, thiserror::Error)]
+  enum TestError {
+    /// Native green assertion or fixture failure.
+    #[error(transparent)]
+    Green(#[from] ResultFailure<GreenError>),
+    /// Native range assertion or fixture failure.
+    #[error(transparent)]
+    Range(#[from] ResultFailure<RangeError>),
+    /// Native node assertion or fixture failure.
+    #[error(transparent)]
+    Node(#[from] OptionFailure<SyntaxNode>),
+    /// Native token assertion or fixture failure.
+    #[error(transparent)]
+    Token(#[from] OptionFailure<SyntaxToken>),
+    /// Native element assertion or fixture failure.
+    #[error(transparent)]
+    Element(#[from] OptionFailure<SyntaxElement>),
+    /// Native green element assertion or fixture failure.
+    #[error(transparent)]
+    GreenElement(#[from] OptionFailure<GreenElement>),
+    /// Native kind assertion or fixture failure.
+    #[error(transparent)]
+    Kind(#[from] ComparisonFailure<SyntaxKind, SyntaxKind>),
+    /// Native optional node assertion or fixture failure.
+    #[error(transparent)]
+    OptionalNode(#[from] ComparisonFailure<Option<SyntaxNode>, Option<SyntaxNode>>),
+    /// Native kinds assertion or fixture failure.
+    #[error(transparent)]
+    Kinds(#[from] ComparisonFailure<Vec<SyntaxKind>, Vec<SyntaxKind>>),
+    /// Native count assertion or fixture failure.
+    #[error(transparent)]
+    Count(#[from] ComparisonFailure<usize, usize>),
+    /// Native texts assertion or fixture failure.
+    #[error(transparent)]
+    Texts(#[from] ComparisonFailure<Vec<String>, Vec<String>>),
+    /// Native offset tokens assertion or fixture failure.
+    #[error(transparent)]
+    OffsetTokens(#[from] ComparisonFailure<OffsetQuery, OffsetQuery>),
+    /// Native optional element assertion or fixture failure.
+    #[error(transparent)]
+    OptionalElement(#[from] ComparisonFailure<Option<SyntaxElement>, Option<SyntaxElement>>),
+    /// Native covered element assertion or fixture failure.
+    #[error(transparent)]
+    CoveredElement(#[from] ComparisonFailure<ChildRangeQuery, ChildRangeQuery>),
+    /// Complete covering-element outcome.
+    #[error(transparent)]
+    CoveringElement(#[from] ComparisonFailure<CoveringQuery, CoveringQuery>),
+    /// Native child-selection booleans for the four boundary cases.
+    #[error(transparent)]
+    Selection(#[from] ComparisonFailure<[bool; 4], [bool; 4]>),
+    /// Native boundary assertion or fixture failure.
+    #[error(transparent)]
+    Boundary(#[from] ComparisonFailure<TokenAtOffset<SyntaxToken>, TokenAtOffset<SyntaxToken>>),
+    /// Native node comparison assertion or fixture failure.
+    #[error(transparent)]
+    NodeComparison(#[from] ComparisonFailure<SyntaxNode, SyntaxNode>),
+    /// Native token comparison assertion or fixture failure.
+    #[error(transparent)]
+    TokenComparison(#[from] ComparisonFailure<SyntaxToken, SyntaxToken>),
+    /// Native hash assertion or fixture failure.
+    #[error(transparent)]
+    Hash(#[from] ComparisonFailure<u64, u64>),
+    /// Native text assertion or fixture failure.
+    #[error(transparent)]
+    Text(#[from] ComparisonFailure<String, String>),
+    /// Native replacement assertion or fixture failure.
+    #[error(transparent)]
+    Replacement(#[from] ComparisonFailure<GreenReplacement, GreenReplacement>),
+    /// Native events assertion or fixture failure.
+    #[error(transparent)]
+    Events(#[from] ComparisonFailure<TraversalTrace, TraversalTrace>),
+    /// Native range comparison assertion or fixture failure.
+    #[error(transparent)]
+    RangeComparison(#[from] ComparisonFailure<TextRange, TextRange>),
+    /// Native boundary tokens assertion or fixture failure.
+    #[error(transparent)]
+    BoundaryTokens(#[from] ComparisonFailure<BoundaryTokens, BoundaryTokens>),
+    /// Native optional token assertion or fixture failure.
+    #[error(transparent)]
+    OptionalToken(#[from] ComparisonFailure<Option<SyntaxToken>, Option<SyntaxToken>>),
+    /// Native literal text assertion or fixture failure.
+    #[error(transparent)]
+    LiteralText(#[from] ComparisonFailure<String, &'static str>),
+    /// Native green elements assertion or fixture failure.
+    #[error(transparent)]
+    GreenElements(#[from] PredicateFailure<(GreenElement, GreenElement)>),
+    /// Native green nodes assertion or fixture failure.
+    #[error(transparent)]
+    GreenNodes(#[from] PredicateFailure<(GreenNode, GreenNode)>),
+    /// Native text predicate assertion or fixture failure.
+    #[error(transparent)]
+    TextPredicate(#[from] PredicateFailure<String>),
+  }
+
   use std::hash::Hash;
   use std::iter;
 
-  use strict_test_support::TestFailure;
-  use strict_test_support::ensure;
+  use strict_test_support::ComparisonFailure;
+  use strict_test_support::OptionFailure;
+  use strict_test_support::PredicateFailure;
+  use strict_test_support::ResultFailure;
   use strict_test_support::ensure_eq;
   use strict_test_support::ensure_ne;
   use strict_test_support::ensure_ok;
   use strict_test_support::ensure_some;
+  use strict_test_support::ensure_that;
 
   use super::RangeError;
   use super::SyntaxElement;
@@ -1019,17 +1130,17 @@ mod tests {
   use crate::test_support::event_trace;
 
   /// Build a token fixture.
-  fn token(kind: u16, text: &str) -> Result<GreenToken, TestFailure> {
+  fn token(kind: u16, text: &str) -> Result<GreenToken, ResultFailure<GreenError>> {
     ensure_ok(GreenToken::new(SyntaxKind(kind), text), "the cursor token fixture must allocate")
   }
 
   /// Build a node fixture.
-  fn node(kind: u16, children: impl IntoIterator<Item = GreenElement>) -> Result<GreenNode, TestFailure> {
+  fn node(kind: u16, children: impl IntoIterator<Item = GreenElement>) -> Result<GreenNode, ResultFailure<GreenError>> {
     ensure_ok(GreenNode::new(SyntaxKind(kind), children), "the cursor node fixture must allocate")
   }
 
   /// Build the shared mixed tree used by cursor behavior tests.
-  fn mixed_tree() -> Result<SyntaxNode, TestFailure> {
+  fn mixed_tree() -> Result<SyntaxNode, ResultFailure<GreenError>> {
     let empty = node(4, std::iter::empty())?;
     let branch = node(2, [
       GreenElement::from(token(3, "β")?),
@@ -1051,45 +1162,53 @@ mod tests {
   }
 
   #[test]
-  fn raw_navigation_preserves_order_in_both_directions() -> Result<(), TestFailure> {
+  fn raw_navigation_preserves_order_in_both_directions() -> Result<(), TestError> {
     let root = mixed_tree()?;
     let branch = ensure_some(root.first_child(), "the root must contain its branch node")?;
-    ensure(branch.kind() == SyntaxKind(2), "node-only navigation must skip the first token")?;
-    ensure(
-      ensure_some(root.last_child(), "the root must have a last child node")?.kind() == SyntaxKind(2),
+    ensure_eq(branch.kind(), SyntaxKind(2), "node-only navigation must skip the first token")?;
+    ensure_eq(
+      ensure_some(root.last_child(), "the root must have a last child node")?.kind(),
+      SyntaxKind(2),
       "the branch must be both the first and last direct node",
     )?;
-    ensure(
-      root.first_child_by_kind(&|kind| kind == SyntaxKind(9)).is_none(),
+    ensure_eq(
+      root.first_child_by_kind(&|kind| kind == SyntaxKind(9)),
+      None,
       "a matcher miss must return None",
     )?;
-    ensure(
+    ensure_eq(
       ensure_some(
         root.first_child_by_kind(&|kind| kind == SyntaxKind(2)),
         "the matcher must find the branch",
       )?
-      .kind()
-        == SyntaxKind(2),
+      .kind(),
+      SyntaxKind(2),
       "a matcher hit must preserve the matched node",
     )?;
 
     let direct = element_kinds(root.children_with_tokens());
-    ensure(
-      direct == vec![SyntaxKind(1), SyntaxKind(2), SyntaxKind(1)],
+    ensure_eq(
+      direct.to_owned(),
+      vec![SyntaxKind(1), SyntaxKind(2), SyntaxKind(1)],
       "direct element iteration must preserve token-node-token order",
     )?;
     let first = ensure_some(root.first_child_or_token(), "the root must have a first element")?;
     let forward = element_kinds(iter::successors(Some(first), SyntaxElement::next_sibling_or_token));
-    ensure(forward == direct, "forward sibling iteration must include the starting element")?;
+    ensure_eq(
+      forward.to_owned(),
+      direct.to_owned(),
+      "forward sibling iteration must include the starting element",
+    )?;
     let last = ensure_some(root.last_child_or_token(), "the root must have a final element")?;
     let reverse = element_kinds(iter::successors(Some(last), SyntaxElement::prev_sibling_or_token));
-    ensure(
-      reverse == vec![SyntaxKind(1), SyntaxKind(2), SyntaxKind(1)],
+    ensure_eq(
+      reverse.to_owned(),
+      vec![SyntaxKind(1), SyntaxKind(2), SyntaxKind(1)],
       "reverse sibling iteration must retain reverse source positions even when kinds repeat",
     )?;
 
     let branch_elements = branch.children_with_tokens().collect::<Vec<_>>();
-    ensure_eq(&branch_elements.len(), &4, "the branch must expose both repeated empty nodes")?;
+    ensure_eq(branch_elements.len(), 4, "the branch must expose both repeated empty nodes")?;
     let beta = ensure_some(
       branch_elements.first().cloned().and_then(NodeOrToken::into_token),
       "the branch must begin with beta",
@@ -1099,44 +1218,51 @@ mod tests {
       "the branch must end with c",
     )?;
     ensure_eq(
-      &ensure_some(beta.next_token(), "beta must have a next token")?.text(),
-      &"c",
+      ensure_some(beta.next_token(), "beta must have a next token")?.text().to_owned(),
+      "c",
       "next_token must cross zero-width nodes",
     )?;
     ensure_eq(
-      &ensure_some(c.prev_token(), "c must have a previous token")?.text(),
-      &"β",
+      ensure_some(c.prev_token(), "c must have a previous token")?.text().to_owned(),
+      "β",
       "prev_token must cross zero-width nodes",
     )?;
     ensure_eq(
-      &ensure_some(c.next_token(), "c must advance out of its branch")?.text(),
-      &"d",
+      ensure_some(c.next_token(), "c must advance out of its branch")?
+        .text()
+        .to_owned(),
+      "d",
       "next_token must cross an ancestor boundary",
     )?;
     ensure_eq(
-      &ensure_some(beta.prev_token(), "beta must retreat out of its branch")?.text(),
-      &"a",
+      ensure_some(beta.prev_token(), "beta must retreat out of its branch")?
+        .text()
+        .to_owned(),
+      "a",
       "prev_token must cross an ancestor boundary",
     )?;
-    ensure_eq(&branch.ancestors().count(), &2, "branch ancestors must include branch and root")?;
-    ensure(
-      root.descendants().map(|node| node.kind()).collect::<Vec<_>>() == vec![SyntaxKind(0), SyntaxKind(2), SyntaxKind(4), SyntaxKind(4)],
+    ensure_eq(branch.ancestors().count(), 2, "branch ancestors must include branch and root")?;
+    ensure_eq(
+      root.descendants().map(|node| node.kind()).collect::<Vec<_>>(),
+      vec![SyntaxKind(0), SyntaxKind(2), SyntaxKind(4), SyntaxKind(4)],
       "node descendants must use preorder and omit tokens",
     )?;
-    ensure(
-      element_kinds(root.descendants_with_tokens())
-        == vec![
-          SyntaxKind(0),
-          SyntaxKind(1),
-          SyntaxKind(2),
-          SyntaxKind(3),
-          SyntaxKind(4),
-          SyntaxKind(4),
-          SyntaxKind(1),
-          SyntaxKind(1),
-        ],
+    ensure_eq(
+      element_kinds(root.descendants_with_tokens()),
+      vec![
+        SyntaxKind(0),
+        SyntaxKind(1),
+        SyntaxKind(2),
+        SyntaxKind(3),
+        SyntaxKind(4),
+        SyntaxKind(4),
+        SyntaxKind(1),
+        SyntaxKind(1),
+      ],
       "element descendants must preserve complete preorder",
     )
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   /// Extract token text from a token-at-offset result.
@@ -1145,42 +1271,43 @@ mod tests {
   }
 
   #[test]
-  fn range_queries_enforce_closed_offsets_and_fixed_boundary_bias() -> Result<(), TestFailure> {
+  fn range_queries_enforce_closed_offsets_and_fixed_boundary_bias() -> Result<(), TestError> {
     let root = mixed_tree()?;
-    ensure(
+    ensure_eq(
       touching_texts(ensure_ok(
         root.token_at_offset(TextSize::from(0)),
         "the start offset must be valid",
-      )?)
-        == vec!["a".to_owned()],
+      )?),
+      vec!["a".to_owned()],
       "the start offset must touch only the first token",
     )?;
-    ensure(
+    ensure_eq(
       touching_texts(ensure_ok(
         root.token_at_offset(TextSize::from(1)),
         "the first boundary must be valid",
-      )?)
-        == vec!["a".to_owned(), "β".to_owned()],
+      )?),
+      vec!["a".to_owned(), "β".to_owned()],
       "an inter-token boundary must return left then right",
     )?;
-    ensure(
+    ensure_eq(
       touching_texts(ensure_ok(
         root.token_at_offset(TextSize::from(3)),
         "the inner boundary must be valid",
-      )?)
-        == vec!["β".to_owned(), "c".to_owned()],
+      )?),
+      vec!["β".to_owned(), "c".to_owned()],
       "zero-width nodes must not displace adjacent non-empty tokens",
     )?;
-    ensure(
-      touching_texts(ensure_ok(root.token_at_offset(TextSize::from(5)), "the end offset must be valid")?) == vec!["d".to_owned()],
+    ensure_eq(
+      touching_texts(ensure_ok(root.token_at_offset(TextSize::from(5)), "the end offset must be valid")?),
+      vec!["d".to_owned()],
       "the closed end offset must touch the final token",
     )?;
-    ensure(
-      root.token_at_offset(TextSize::from(6))
-        == Err(RangeError::OffsetOutOfBounds {
-          offset: TextSize::from(6),
-          valid:  TextRange::new(TextSize::from(0), TextSize::from(5)),
-        }),
+    let out_of_bounds_offset = ensure_eq(
+      root.token_at_offset(TextSize::from(6)),
+      Err(RangeError::OffsetOutOfBounds {
+        offset: TextSize::from(6),
+        valid:  TextRange::new(TextSize::from(0), TextSize::from(5)),
+      }),
       "an offset beyond the closed interval must be rejected",
     )?;
 
@@ -1191,8 +1318,9 @@ mod tests {
       )?,
       "the internal empty range must select a direct child",
     )?;
-    ensure(
-      right_biased.kind() == SyntaxKind(2),
+    ensure_eq(
+      right_biased.kind(),
+      SyntaxKind(2),
       "an internal empty range must prefer the right child",
     )?;
     let end_biased = ensure_some(
@@ -1202,44 +1330,49 @@ mod tests {
       )?,
       "the end empty range must select the final child",
     )?;
-    ensure(end_biased.kind() == SyntaxKind(1), "the container end must select its final child")?;
-    ensure(
+    ensure_eq(end_biased.kind(), SyntaxKind(1), "the container end must select its final child")?;
+    ensure_eq(
       ensure_ok(
         root.child_or_token_at_range(TextRange::new(TextSize::from(0), TextSize::from(2))),
         "the spanning range must still be valid",
-      )?
-      .is_none(),
+      )?,
+      None,
       "a range spanning direct children must return None",
     )?;
     let covered = ensure_ok(
       root.covering_element(TextRange::new(TextSize::from(1), TextSize::from(3))),
       "the beta range must be coverable",
     )?;
-    ensure(
-      covered.kind() == SyntaxKind(3),
+    ensure_eq(
+      covered.kind(),
+      SyntaxKind(3),
       "covering_element must descend to the containing token",
     )?;
-    ensure(
-      root.child_or_token_at_range(TextRange::new(TextSize::from(0), TextSize::from(6)))
-        == Err(RangeError::RangeOutOfBounds {
-          requested: TextRange::new(TextSize::from(0), TextSize::from(6)),
-          valid:     root.text_range(),
-        }),
+    let invalid_child_range = ensure_eq(
+      root.child_or_token_at_range(TextRange::new(TextSize::from(0), TextSize::from(6))),
+      Err(RangeError::RangeOutOfBounds {
+        requested: TextRange::new(TextSize::from(0), TextSize::from(6)),
+        valid:     root.text_range(),
+      }),
       "out-of-bounds ranges must be rejected",
     )?;
 
     let empty = SyntaxNode::new_root(node(8, std::iter::empty())?);
-    ensure(
+    ensure_eq(
       ensure_ok(
         empty.token_at_offset(TextSize::from(0)),
         "an empty root's sole offset must be valid",
-      )? == TokenAtOffset::None,
+      )?,
+      TokenAtOffset::None,
       "an empty root must not invent a token",
     )
+    .map(|final_check| (out_of_bounds_offset, invalid_child_range, final_check))
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   #[test]
-  fn cursor_identity_uses_green_allocation_and_absolute_offset() -> Result<(), TestFailure> {
+  fn cursor_identity_uses_green_allocation_and_absolute_offset() -> Result<(), TestError> {
     let root = mixed_tree()?;
     let reconstructed = SyntaxNode::new_root(root.green().clone());
     let separate = SyntaxNode::new_root(node(0, [
@@ -1253,23 +1386,23 @@ mod tests {
       GreenElement::from(token(1, "d")?),
     ])?);
     ensure_eq(
-      &root,
-      &reconstructed,
+      root.to_owned(),
+      reconstructed.to_owned(),
       "reconstruction from the same green root must preserve cursor identity",
     )?;
     ensure_ne(
-      &root,
-      &separate,
+      root.to_owned(),
+      separate.to_owned(),
       "a structurally equal but separate green root must have different cursor identity",
     )?;
 
     let branch = ensure_some(root.first_child(), "the branch must exist")?;
     let empties = branch.children().collect::<Vec<_>>();
-    let first_empty = ensure_some(empties.first(), "the first empty node must exist")?;
-    let second_empty = ensure_some(empties.get(1), "the second empty node must exist")?;
+    let first_empty = ensure_some(empties.first().cloned(), "the first empty node must exist")?;
+    let second_empty = ensure_some(empties.get(1).cloned(), "the second empty node must exist")?;
     ensure_eq(
-      first_empty,
-      second_empty,
+      first_empty.to_owned(),
+      second_empty.to_owned(),
       "repeated zero-width nodes with shared green allocation and offset intentionally share public cursor identity",
     )?;
 
@@ -1283,8 +1416,8 @@ mod tests {
       .filter_map(NodeOrToken::into_token)
       .collect::<Vec<_>>();
     ensure_ne(
-      ensure_some(repeated_tokens.first(), "the first repeated token must exist")?,
-      ensure_some(repeated_tokens.get(1), "the second repeated token must exist")?,
+      ensure_some(repeated_tokens.first().cloned(), "the first repeated token must exist")?,
+      ensure_some(repeated_tokens.get(1).cloned(), "the second repeated token must exist")?,
       "the same token allocation at different absolute offsets must have different cursor identity",
     )?;
 
@@ -1294,21 +1427,25 @@ mod tests {
       Hash::hash,
       "equal cursors must produce equal identity hashes",
     )
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   /// Assert thread-transfer traits through a generic bound.
   fn send_sync<Value: Send + Sync>() {}
 
   #[test]
-  fn raw_cursor_handles_are_one_word_send_and_sync() -> Result<(), TestFailure> {
+  fn raw_cursor_handles_are_one_word_send_and_sync() -> Result<(), TestError> {
     send_sync::<SyntaxNode>();
     send_sync::<SyntaxToken>();
     ensure_one_word::<SyntaxNode>("a raw syntax node must remain one machine word")?;
     ensure_one_word::<SyntaxToken>("a raw syntax token must remain one machine word")
+      .map(drop)
+      .map_err(TestError::from)
   }
 
   #[test]
-  fn functional_replacement_rebuilds_only_the_ancestor_spine() -> Result<(), TestFailure> {
+  fn functional_replacement_rebuilds_only_the_ancestor_spine() -> Result<(), TestError> {
     let root = mixed_tree()?;
     let branch = ensure_some(root.first_child(), "the replaceable branch must exist")?;
     let replacement_branch = node(2, [GreenElement::from(token(3, "z")?)])?;
@@ -1317,27 +1454,32 @@ mod tests {
       "a same-kind node replacement must rebuild the root",
     )?;
     ensure_eq(
-      &rebuilt.to_string(),
-      &"azd".to_owned(),
+      rebuilt.to_string(),
+      "azd".to_owned(),
       "node replacement must preserve the unaffected context",
     )?;
-    ensure(
-      ensure_some(rebuilt.children().next(), "the rebuilt root's first child must exist")?
-        .to_owned()
-        .ptr_eq(&GreenElement::from(token_from_root(&root, "a")?.green().clone())),
+    ensure_that(
+      (
+        ensure_some(
+          rebuilt.children().next().map(|child| child.to_owned()),
+          "the rebuilt root's first child must exist",
+        )?,
+        GreenElement::from(token_from_root(&root, "a")?.green().clone()),
+      ),
       "the unchanged prefix token must retain allocation identity",
+      |(left, right)| left.ptr_eq(right),
     )?;
     ensure_eq(
-      &root.to_string(),
-      &"aβcd".to_owned(),
+      root.to_string(),
+      "aβcd".to_owned(),
       "replacement must leave the immutable source unchanged",
     )?;
-    ensure(
-      branch.replace_with(node(9, std::iter::empty())?)
-        == Err(GreenError::KindMismatch {
-          expected: SyntaxKind(2),
-          actual:   SyntaxKind(9),
-        }),
+    let rejected_kind = ensure_eq(
+      branch.replace_with(node(9, std::iter::empty())?),
+      Err(GreenError::KindMismatch {
+        expected: SyntaxKind(2),
+        actual:   SyntaxKind(9),
+      }),
       "a node kind mismatch must fail before ancestor rebuilding",
     )?;
 
@@ -1347,22 +1489,25 @@ mod tests {
       "a same-kind token replacement must rebuild every ancestor",
     )?;
     ensure_eq(
-      &replaced_token_root.to_string(),
-      &"aβCd".to_owned(),
+      replaced_token_root.to_string(),
+      "aβCd".to_owned(),
       "token replacement must preserve all unaffected source text",
     )?;
-    ensure(
-      c.replace_with(token(9, "C")?)
-        == Err(GreenError::KindMismatch {
-          expected: SyntaxKind(1),
-          actual:   SyntaxKind(9),
-        }),
+    ensure_eq(
+      c.replace_with(token(9, "C")?),
+      Err(GreenError::KindMismatch {
+        expected: SyntaxKind(1),
+        actual:   SyntaxKind(9),
+      }),
       "a token kind mismatch must fail before ancestor rebuilding",
     )
+    .map(|final_check| (rejected_kind, final_check))
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   /// Find a token with exact text in one cursor tree.
-  fn token_from_root(root: &SyntaxNode, text: &str) -> Result<SyntaxToken, TestFailure> {
+  fn token_from_root(root: &SyntaxNode, text: &str) -> Result<SyntaxToken, OptionFailure<SyntaxToken>> {
     ensure_some(
       root
         .descendants_with_tokens()
@@ -1373,23 +1518,25 @@ mod tests {
   }
 
   #[test]
-  fn preorder_emits_balanced_enter_leave_events() -> Result<(), TestFailure> {
+  fn preorder_emits_balanced_enter_leave_events() -> Result<(), TestError> {
     let root = mixed_tree()?;
     let events = event_trace(root.preorder(), |node| node.kind());
-    ensure(
-      events
-        == vec![
-          (true, SyntaxKind(0)),
-          (true, SyntaxKind(2)),
-          (true, SyntaxKind(4)),
-          (false, SyntaxKind(4)),
-          (true, SyntaxKind(4)),
-          (false, SyntaxKind(4)),
-          (false, SyntaxKind(2)),
-          (false, SyntaxKind(0)),
-        ],
+    ensure_eq(
+      events.to_owned(),
+      vec![
+        (true, SyntaxKind(0)),
+        (true, SyntaxKind(2)),
+        (true, SyntaxKind(4)),
+        (false, SyntaxKind(4)),
+        (true, SyntaxKind(4)),
+        (false, SyntaxKind(4)),
+        (false, SyntaxKind(2)),
+        (false, SyntaxKind(0)),
+      ],
       "node preorder must emit every balanced event in source order",
     )
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   /// Raw cursor fixture spanning node/token sibling boundaries.
@@ -1405,7 +1552,7 @@ mod tests {
   }
 
   /// Build the shared raw cursor fixture.
-  fn raw_fixture() -> Result<RawFixture, TestFailure> {
+  fn raw_fixture() -> Result<RawFixture, TestError> {
     let left_green = node(2, [GreenElement::from(token(1, "left")?)])?;
     let right_green = node(3, std::iter::empty())?;
     let root_green = node(0, [
@@ -1432,84 +1579,97 @@ mod tests {
   }
 
   #[test]
-  fn raw_node_sibling_navigation_covers_both_directions_and_misses() -> Result<(), TestFailure> {
+  fn raw_node_sibling_navigation_covers_both_directions_and_misses() -> Result<(), TestError> {
     let RawFixture {
       left,
       right,
       ..
     } = raw_fixture()?;
-    ensure(
-      ensure_some(left.next_sibling(), "the left node must have a later node sibling")? == right,
+    ensure_eq(
+      ensure_some(left.next_sibling(), "the left node must have a later node sibling")?,
+      right.to_owned(),
       "next_sibling must skip the intervening token",
     )?;
-    ensure(
-      ensure_some(right.prev_sibling(), "the right node must have an earlier node sibling")? == left,
+    ensure_eq(
+      ensure_some(right.prev_sibling(), "the right node must have an earlier node sibling")?,
+      left.to_owned(),
       "prev_sibling must skip the intervening token",
     )?;
-    ensure(left.prev_sibling().is_none(), "the first node sibling must have no previous node")?;
-    ensure(right.next_sibling().is_none(), "the last node sibling must have no next node")?;
-    ensure(
-      left.next_sibling_by_kind(&|kind| kind == SyntaxKind(3)) == Some(right.clone()),
+    ensure_eq(left.prev_sibling(), None, "the first node sibling must have no previous node")?;
+    ensure_eq(right.next_sibling(), None, "the last node sibling must have no next node")?;
+    ensure_eq(
+      left.next_sibling_by_kind(&|kind| kind == SyntaxKind(3)),
+      Some(right.clone()),
       "kind-filtered node navigation must find a later matching sibling",
     )?;
-    ensure(
-      left.next_sibling_by_kind(&|kind| kind == SyntaxKind(9)).is_none(),
+    ensure_eq(
+      left.next_sibling_by_kind(&|kind| kind == SyntaxKind(9)),
+      None,
       "kind-filtered node navigation must return None on a miss",
     )?;
-    ensure(
-      left.siblings(Direction::Next).map(|node| node.kind()).collect::<Vec<_>>() == vec![SyntaxKind(2), SyntaxKind(3)],
+    ensure_eq(
+      left.siblings(Direction::Next).map(|node| node.kind()).collect::<Vec<_>>(),
+      vec![SyntaxKind(2), SyntaxKind(3)],
       "forward node siblings must include the starting node and skip tokens",
     )?;
-    ensure(
-      right.siblings(Direction::Prev).map(|node| node.kind()).collect::<Vec<_>>() == vec![SyntaxKind(3), SyntaxKind(2)],
+    ensure_eq(
+      right.siblings(Direction::Prev).map(|node| node.kind()).collect::<Vec<_>>(),
+      vec![SyntaxKind(3), SyntaxKind(2)],
       "reverse node siblings must include the starting node in reverse order",
     )
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   #[test]
-  fn raw_element_sibling_navigation_crosses_variants_and_preserves_order() -> Result<(), TestFailure> {
+  fn raw_element_sibling_navigation_crosses_variants_and_preserves_order() -> Result<(), TestError> {
     let RawFixture {
       root,
       left,
       right,
       separator,
     } = raw_fixture()?;
-    ensure(
-      root.first_child_or_token_by_kind(&|kind| kind == SyntaxKind(9)).is_none(),
+    ensure_eq(
+      root.first_child_or_token_by_kind(&|kind| kind == SyntaxKind(9)),
+      None,
       "the direct-element matcher must return None on a miss",
     )?;
-    ensure(
-      left.next_sibling_or_token_by_kind(&|kind| kind == SyntaxKind(3)) == Some(SyntaxElement::from(right.clone())),
+    ensure_eq(
+      left.next_sibling_or_token_by_kind(&|kind| kind == SyntaxKind(3)),
+      Some(SyntaxElement::from(right.clone())),
       "node element navigation must skip to a later matching variant",
     )?;
-    ensure(
-      separator.next_sibling_or_token_by_kind(&|kind| kind == SyntaxKind(5)).is_some(),
+    ensure_some(
+      separator.next_sibling_or_token_by_kind(&|kind| kind == SyntaxKind(5)),
       "token element navigation must find a later matching sibling",
     )?;
-    ensure(
-      separator.next_sibling_or_token_by_kind(&|kind| kind == SyntaxKind(9)).is_none(),
+    ensure_eq(
+      separator.next_sibling_or_token_by_kind(&|kind| kind == SyntaxKind(9)),
+      None,
       "token element navigation must return None on a miss",
     )?;
-    ensure(
+    ensure_eq(
       separator
         .siblings_with_tokens(Direction::Prev)
         .map(|element| element.kind())
-        .collect::<Vec<_>>()
-        == vec![SyntaxKind(4), SyntaxKind(2)],
+        .collect::<Vec<_>>(),
+      vec![SyntaxKind(4), SyntaxKind(2)],
       "reverse token siblings must preserve direct reverse source order",
     )?;
-    ensure(
+    ensure_eq(
       left
         .siblings_with_tokens(Direction::Next)
         .map(|element| element.kind())
-        .collect::<Vec<_>>()
-        == vec![SyntaxKind(2), SyntaxKind(4), SyntaxKind(3), SyntaxKind(5)],
+        .collect::<Vec<_>>(),
+      vec![SyntaxKind(2), SyntaxKind(4), SyntaxKind(3), SyntaxKind(5)],
       "forward node element siblings must cross variants in source order",
     )
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   #[test]
-  fn raw_element_metadata_and_boundaries_preserve_variant_contracts() -> Result<(), TestFailure> {
+  fn raw_element_metadata_and_boundaries_preserve_variant_contracts() -> Result<(), TestError> {
     let RawFixture {
       root,
       left,
@@ -1518,88 +1678,96 @@ mod tests {
     } = raw_fixture()?;
     let node_element = SyntaxElement::from(left.clone());
     let token_element = SyntaxElement::from(separator.clone());
-    ensure(node_element.index() == 0, "node elements must expose their parent index")?;
-    ensure(token_element.index() == 1, "token elements must expose their parent index")?;
-    ensure(
-      node_element.text_range() == left.text_range(),
+    ensure_eq(node_element.index(), 0, "node elements must expose their parent index")?;
+    ensure_eq(token_element.index(), 1, "token elements must expose their parent index")?;
+    ensure_eq(
+      node_element.text_range(),
+      left.text_range(),
       "node elements must preserve node ranges",
     )?;
-    ensure(
-      token_element.text_range() == separator.text_range(),
+    ensure_eq(
+      token_element.text_range(),
+      separator.text_range(),
       "token elements must preserve token ranges",
     )?;
-    ensure(
-      node_element.parent() == Some(root.clone()),
+    ensure_eq(
+      node_element.parent(),
+      Some(root.clone()),
       "node elements must preserve their parent",
     )?;
-    ensure(
-      token_element.parent() == Some(root.clone()),
+    ensure_eq(
+      token_element.parent(),
+      Some(root.clone()),
       "token elements must preserve their parent",
     )?;
     ensure_eq(
-      &node_element.ancestors().count(),
-      &2,
+      node_element.ancestors().count(),
+      2,
       "node-element ancestors must begin with the node itself",
     )?;
     ensure_eq(
-      &token_element.ancestors().count(),
-      &1,
+      token_element.ancestors().count(),
+      1,
       "token-element ancestors must begin with the token parent",
     )?;
-    ensure(
-      ensure_some(node_element.first_token(), "the left node element must have a first token")?.text() == "left",
+    ensure_eq(
+      ensure_some(node_element.first_token(), "the left node element must have a first token")?
+        .text()
+        .to_owned(),
+      "left",
       "node-element first_token must descend into the node",
     )?;
-    ensure(
-      ensure_some(node_element.last_token(), "the left node element must have a last token")?.text() == "left",
+    ensure_eq(
+      ensure_some(node_element.last_token(), "the left node element must have a last token")?
+        .text()
+        .to_owned(),
+      "left",
       "node-element last_token must descend into the node",
     )?;
-    ensure(
-      (token_element.first_token(), token_element.last_token()) == (Some(separator.clone()), Some(separator.clone())),
+    ensure_eq(
+      (token_element.first_token(), token_element.last_token()),
+      (Some(separator.clone()), Some(separator.clone())),
       "token elements must return themselves as both boundary tokens",
     )?;
-    ensure(
-      token_element
-        .green_owned()
-        .ptr_eq(&GreenElement::from(separator.green().clone())),
+    ensure_that(
+      (token_element.green_owned(), GreenElement::from(separator.green().clone())),
       "token-element green cloning must preserve allocation identity",
+      |(left, right)| left.ptr_eq(right),
     )?;
-    ensure(
-      node_element.green_owned().ptr_eq(&GreenElement::from(left.green().clone())),
+    ensure_that(
+      (node_element.green_owned(), GreenElement::from(left.green().clone())),
       "node-element green cloning must preserve allocation identity",
+      |(left, right)| left.ptr_eq(right),
     )?;
-    ensure(
-      token_element
-        .next_sibling_or_token_by_kind(&|kind| kind == SyntaxKind(3))
-        .is_some(),
+    ensure_some(
+      token_element.next_sibling_or_token_by_kind(&|kind| kind == SyntaxKind(3)),
       "element-level matching must delegate across the token-to-node boundary",
     )?;
-    ensure(
-      node_element.prev_sibling_or_token().is_none(),
+    ensure_eq(
+      node_element.prev_sibling_or_token(),
+      None,
       "the first node element must have no previous direct element",
     )
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   #[test]
-  fn raw_cursor_formatting_hashing_and_empty_navigation_are_total() -> Result<(), TestFailure> {
+  fn raw_cursor_formatting_hashing_and_empty_navigation_are_total() -> Result<(), TestError> {
     let RawFixture {
       root,
       separator,
       ..
     } = raw_fixture()?;
-    ensure_eq(
-      &separator.to_string(),
-      &":".to_owned(),
-      "raw token display must preserve exact text",
-    )?;
-    ensure(
-      format!("{separator:?}").contains("SyntaxToken"),
+    ensure_eq(separator.to_string(), ":".to_owned(), "raw token display must preserve exact text")?;
+    ensure_that(
+      format!("{separator:?}"),
       "raw token debug output must expose token metadata",
+      |subject| subject.contains("SyntaxToken"),
     )?;
-    ensure(
-      format!("{root:?}").contains("SyntaxNode"),
-      "raw node debug output must expose node metadata",
-    )?;
+    ensure_that(format!("{root:?}"), "raw node debug output must expose node metadata", |subject| {
+      subject.contains("SyntaxNode")
+    })?;
     let reconstructed_separator = ensure_some(
       SyntaxNode::new_root(root.green().clone())
         .children_with_tokens()
@@ -1614,40 +1782,45 @@ mod tests {
     )?;
 
     let empty = SyntaxNode::new_root(node(8, std::iter::empty())?);
-    ensure(empty.first_child().is_none(), "an empty node must have no first child node")?;
-    ensure(empty.last_child().is_none(), "an empty node must have no last child node")?;
-    ensure(empty.first_child_or_token().is_none(), "an empty node must have no first element")?;
-    ensure(empty.last_child_or_token().is_none(), "an empty node must have no last element")?;
-    ensure(empty.first_token().is_none(), "an empty node must have no first token")?;
-    ensure(empty.last_token().is_none(), "an empty node must have no last token")
+    ensure_eq(empty.first_child(), None, "an empty node must have no first child node")?;
+    ensure_eq(empty.last_child(), None, "an empty node must have no last child node")?;
+    ensure_eq(empty.first_child_or_token(), None, "an empty node must have no first element")?;
+    ensure_eq(empty.last_child_or_token(), None, "an empty node must have no last element")?;
+    ensure_eq(empty.first_token(), None, "an empty node must have no first token")?;
+    ensure_eq(empty.last_token(), None, "an empty node must have no last token")
+      .map(drop)
+      .map_err(TestError::from)
   }
 
   #[test]
-  fn replacing_a_root_reuses_the_validated_replacement_without_an_ancestor_spine() -> Result<(), TestFailure> {
+  fn replacing_a_root_reuses_the_validated_replacement_without_an_ancestor_spine() -> Result<(), TestError> {
     let source = SyntaxNode::new_root(node(7, [GreenElement::from(token(1, "old")?)])?);
     let replacement = node(7, [GreenElement::from(token(1, "new")?)])?;
     let rebuilt = ensure_ok(
       source.replace_with(replacement.clone()),
       "a same-kind root replacement must succeed without requiring a parent",
     )?;
-    ensure(
-      rebuilt.ptr_eq(&replacement),
+    ensure_that(
+      (rebuilt.to_owned(), replacement.to_owned()),
       "root replacement must return the validated replacement allocation directly",
+      |(left, right)| left.ptr_eq(right),
     )?;
     ensure_eq(
-      &rebuilt.to_string(),
-      &"new".to_owned(),
+      rebuilt.to_string(),
+      "new".to_owned(),
       "root replacement must preserve replacement text",
     )?;
     ensure_eq(
-      &source.to_string(),
-      &"old".to_owned(),
+      source.to_string(),
+      "old".to_owned(),
       "root replacement must leave the immutable source reusable",
     )
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   #[test]
-  fn zero_width_tokens_and_consuming_navigation_preserve_boundary_identity() -> Result<(), TestFailure> {
+  fn zero_width_tokens_and_consuming_navigation_preserve_boundary_identity() -> Result<(), TestError> {
     let root = SyntaxNode::new_root(node(0, [
       GreenElement::from(token(1, "")?),
       GreenElement::from(token(1, "a")?),
@@ -1701,52 +1874,67 @@ mod tests {
     let distinct = ensure_some(distinct_root.first_token(), "the separately allocated zero-width token must exist")?;
     let original = ensure_some(root.first_token(), "the original zero-width token must remain reachable")?;
 
-    ensure(
-      (
-        second_range,
-        second_index,
-        third.text_range(),
-        third.index(),
-        touching_start,
-        touching_end,
-        original == distinct,
-        spanning.kind(),
-        outside,
-        selection_polarities,
-      ) == (
-        TextRange::new(TextSize::default(), TextSize::from(1)),
-        1,
-        TextRange::new(TextSize::from(1), TextSize::from(2)),
-        2,
-        vec!["a".to_owned()],
-        vec!["b".to_owned()],
-        false,
-        SyntaxKind(0),
-        Err(RangeError::RangeOutOfBounds {
-          requested: TextRange::new(TextSize::default(), TextSize::from(3)),
-          valid:     TextRange::new(TextSize::default(), TextSize::from(2)),
-        }),
-        [true, false, true, false],
-      ),
-      "zero-width filtering, consuming reuse, closed boundaries, and token allocation identity must remain independent",
+    ensure_eq(
+      second_range,
+      TextRange::new(TextSize::default(), TextSize::from(1)),
+      "the second token must start after the zero-width token",
+    )?;
+    ensure_eq(second_index, 1, "zero-width filtering must retain the original child index")?;
+    ensure_eq(
+      third.text_range(),
+      TextRange::new(TextSize::from(1), TextSize::from(2)),
+      "consuming navigation must preserve the later token range",
+    )?;
+    ensure_eq(third.index(), 2, "consuming navigation must preserve the later token index")?;
+    ensure_eq(
+      touching_start,
+      vec!["a".to_owned()],
+      "a closed start boundary must include the touching token",
+    )?;
+    ensure_eq(
+      touching_end,
+      vec!["b".to_owned()],
+      "a closed end boundary must include the touching token",
+    )?;
+    ensure_ne(
+      original,
+      distinct,
+      "separately allocated zero-width tokens must retain distinct identities",
+    )?;
+    ensure_eq(spanning.kind(), SyntaxKind(0), "the spanning range must select the root")?;
+    let out_of_bounds_cover = ensure_eq(
+      outside,
+      Err(RangeError::RangeOutOfBounds {
+        requested: TextRange::new(TextSize::default(), TextSize::from(3)),
+        valid:     TextRange::new(TextSize::default(), TextSize::from(2)),
+      }),
+      "covering queries must reject ranges outside the root",
+    )?;
+    ensure_eq(
+      selection_polarities,
+      [true, false, true, false],
+      "child selection must respect both closed boundaries and containment",
     )
+    .map(|final_check| (out_of_bounds_cover, final_check))
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   #[test]
-  fn deep_cursor_traversal_and_formatting_do_not_recurse() -> Result<(), TestFailure> {
+  fn deep_cursor_traversal_and_formatting_do_not_recurse() -> Result<(), TestError> {
     let mut green = node(7, [GreenElement::from(token(1, "x")?)])?;
     for _ in 0..4_096 {
       green = node(7, [GreenElement::from(green)])?;
     }
     let root = SyntaxNode::new_root(green);
     ensure_eq(
-      &root.descendants().count(),
-      &4_097,
+      root.descendants().count(),
+      4_097,
       "deep node traversal must visit every nested node",
     )?;
     ensure_eq(
-      &root.to_string(),
-      &"x".to_owned(),
+      root.to_string(),
+      "x".to_owned(),
       "deep cursor display must reach the token iteratively",
     )?;
     let leaf = ensure_some(root.first_token(), "the deep leaf token must be reachable")?;

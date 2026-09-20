@@ -175,133 +175,182 @@ impl<Token> ExactSizeIterator for TokenAtOffset<Token> {}
 
 #[cfg(test)]
 mod tests {
-  use strict_test_support::TestFailure;
-  use strict_test_support::ensure;
+  /// Native mapped element retained on both sides of a comparison.
+  type MappedElement = NodeOrToken<u16, usize>;
+  /// Native token size hint retained on both sides of a comparison.
+  type TokenSizeHint = (usize, Option<usize>);
+
+  /// Native fixture and assertion failures for this module.
+  #[derive(Debug, thiserror::Error)]
+  enum TestError {
+    /// Native mapped element assertion or fixture failure.
+    #[error(transparent)]
+    MappedElement(#[from] ComparisonFailure<MappedElement, MappedElement>),
+    /// Native optional number assertion or fixture failure.
+    #[error(transparent)]
+    OptionalNumber(#[from] ComparisonFailure<Option<u8>, Option<u8>>),
+    /// Native optional text assertion or fixture failure.
+    #[error(transparent)]
+    OptionalText(#[from] ComparisonFailure<Option<&'static str>, Option<&'static str>>),
+    /// Native text assertion or fixture failure.
+    #[error(transparent)]
+    Text(#[from] ComparisonFailure<String, String>),
+    /// Native offset tokens assertion or fixture failure.
+    #[error(transparent)]
+    OffsetTokens(#[from] ComparisonFailure<TokenAtOffset<u16>, TokenAtOffset<u16>>),
+    /// Native size hint assertion or fixture failure.
+    #[error(transparent)]
+    SizeHint(#[from] ComparisonFailure<TokenSizeHint, TokenSizeHint>),
+    /// Native count assertion or fixture failure.
+    #[error(transparent)]
+    Count(#[from] ComparisonFailure<usize, usize>),
+    /// Native mapped tokens assertion or fixture failure.
+    #[error(transparent)]
+    MappedTokens(#[from] ComparisonFailure<Vec<u16>, Vec<u16>>),
+    /// Native event assertion or fixture failure.
+    #[error(transparent)]
+    Event(#[from] ComparisonFailure<WalkEvent<u16>, WalkEvent<u16>>),
+    /// Native borrow assertion or fixture failure.
+    #[error(transparent)]
+    Borrow(#[from] PredicateFailure<NodeOrToken<u8, &'static str>>),
+  }
+
+  use strict_test_support::ComparisonFailure;
+  use strict_test_support::PredicateFailure;
   use strict_test_support::ensure_eq;
+  use strict_test_support::ensure_that;
 
   use super::NodeOrToken;
   use super::TokenAtOffset;
   use super::WalkEvent;
 
   #[test]
-  fn node_or_token_preserves_variant_through_access_and_mapping() -> Result<(), TestFailure> {
+  fn node_or_token_preserves_variant_through_access_and_mapping() -> Result<(), TestError> {
     let node = NodeOrToken::<u8, &str>::Node(3);
-    ensure(node.as_node() == Some(&3), "node borrowing must preserve the node value")?;
-    ensure(node.as_token().is_none(), "node borrowing must not invent a token")?;
-    ensure(
-      node.as_ref() == NodeOrToken::Node(&3),
-      "borrowing the union must preserve the node variant",
+    ensure_that(
+      node,
+      "borrowing a node must retain its value and variant without inventing a token",
+      |subject| subject.as_node() == Some(&3) && subject.as_token().is_none() && subject.as_ref() == NodeOrToken::Node(&3),
     )?;
     ensure_eq(
-      &node.map(u16::from, str::len),
-      &NodeOrToken::<u16, usize>::Node(3),
+      node.map(u16::from, str::len),
+      NodeOrToken::<u16, usize>::Node(3),
       "node mapping must use only the node mapper",
     )?;
-    ensure(node.into_node() == Some(3), "node extraction must return the node")?;
-    ensure(
-      node.into_token().is_none(),
-      "extracting a token from the node variant must return None",
-    )?;
+    ensure_eq(node.into_node(), Some(3), "node extraction must return the node")?;
+    ensure_eq(node.into_token(), None, "extracting a token from the node variant must return None")?;
 
     let token = NodeOrToken::<u8, &str>::Token("text");
-    ensure(token.as_token() == Some(&"text"), "token borrowing must preserve the token value")?;
-    ensure(token.as_node().is_none(), "token borrowing must not invent a node")?;
-    ensure(
-      token.as_ref() == NodeOrToken::Token(&"text"),
-      "borrowing the union must preserve the token variant",
+    ensure_that(
+      token,
+      "borrowing a token must retain its value and variant without inventing a node",
+      |subject| subject.as_token() == Some(&"text") && subject.as_node().is_none() && subject.as_ref() == NodeOrToken::Token(&"text"),
     )?;
     ensure_eq(
-      &token.map(u16::from, str::len),
-      &NodeOrToken::<u16, usize>::Token(4),
+      token.map(u16::from, str::len),
+      NodeOrToken::<u16, usize>::Token(4),
       "token mapping must use only the token mapper",
     )?;
-    ensure(token.into_token() == Some("text"), "token extraction must return the token")?;
-    ensure(
-      token.into_node().is_none(),
-      "extracting a node from the token variant must return None",
-    )?;
+    ensure_eq(token.into_token(), Some("text"), "token extraction must return the token")?;
+    ensure_eq(token.into_node(), None, "extracting a node from the token variant must return None")?;
     ensure_eq(
-      &format!("{}", NodeOrToken::<u8, &str>::Node(7)),
-      &"7".to_owned(),
+      format!("{}", NodeOrToken::<u8, &str>::Node(7)),
+      "7".to_owned(),
       "node display must delegate to the contained node",
     )?;
     ensure_eq(
-      &format!("{}", NodeOrToken::<u8, &str>::Token("shown")),
-      &"shown".to_owned(),
+      format!("{}", NodeOrToken::<u8, &str>::Token("shown")),
+      "shown".to_owned(),
       "display must delegate to the active variant",
     )
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   #[test]
-  fn token_at_offset_bias_and_iteration_preserve_left_to_right_order() -> Result<(), TestFailure> {
-    ensure(
-      TokenAtOffset::<u8>::Between(1, 2).left_biased() == Some(1),
+  fn token_at_offset_bias_and_iteration_preserve_left_to_right_order() -> Result<(), TestError> {
+    ensure_eq(
+      TokenAtOffset::<u8>::Between(1, 2).left_biased(),
+      Some(1),
       "left bias must select the left boundary token",
     )?;
-    ensure(
-      TokenAtOffset::<u8>::Between(1, 2).right_biased() == Some(2),
+    ensure_eq(
+      TokenAtOffset::<u8>::Between(1, 2).right_biased(),
+      Some(2),
       "right bias must select the right boundary token",
     )?;
-    ensure(
-      TokenAtOffset::<u8>::Single(3).left_biased() == Some(3),
+    ensure_eq(
+      TokenAtOffset::<u8>::Single(3).left_biased(),
+      Some(3),
       "either bias must preserve a single token",
     )?;
-    ensure(
-      TokenAtOffset::<u8>::Single(3).right_biased() == Some(3),
+    ensure_eq(
+      TokenAtOffset::<u8>::Single(3).right_biased(),
+      Some(3),
       "right bias must preserve a single token",
     )?;
-    ensure(
-      TokenAtOffset::<u8>::None.right_biased().is_none(),
-      "biasing no token must remain None",
-    )?;
-    ensure(
-      TokenAtOffset::<u8>::None.left_biased().is_none(),
+    ensure_eq(TokenAtOffset::<u8>::None.right_biased(), None, "biasing no token must remain None")?;
+    ensure_eq(
+      TokenAtOffset::<u8>::None.left_biased(),
+      None,
       "left-biasing no token must remain None",
     )?;
-    ensure(
-      TokenAtOffset::<u8>::None.map(u16::from) == TokenAtOffset::None,
+    ensure_eq(
+      TokenAtOffset::<u8>::None.map(u16::from),
+      TokenAtOffset::None,
       "mapping an empty result must remain empty",
     )?;
-    ensure(
-      TokenAtOffset::Single(4_u8).map(u16::from) == TokenAtOffset::Single(4_u16),
+    ensure_eq(
+      TokenAtOffset::Single(4_u8).map(u16::from),
+      TokenAtOffset::Single(4_u16),
       "mapping a single result must preserve its value",
     )?;
     let none = TokenAtOffset::<u8>::None;
-    ensure(
-      none.size_hint() == (0, Some(0)),
+    ensure_eq(
+      none.size_hint(),
+      (0, Some(0)),
       "an empty result must report an exact zero iterator size",
     )?;
     let single = TokenAtOffset::Single(3_u8);
-    ensure(
-      single.size_hint() == (1, Some(1)),
+    ensure_eq(
+      single.size_hint(),
+      (1, Some(1)),
       "a single result must report an exact one-token iterator size",
     )?;
     let mut between = TokenAtOffset::Between("left", "right");
-    ensure(
-      between.size_hint() == (2, Some(2)),
+    ensure_eq(
+      between.size_hint(),
+      (2, Some(2)),
       "a boundary result must report an exact two-token iterator size",
     )?;
-    ensure_eq(&between.len(), &2, "a boundary iterator must begin with two tokens")?;
-    ensure(between.next() == Some("left"), "boundary iteration must yield the left token first")?;
-    ensure_eq(&between.len(), &1, "yielding left must retain one token")?;
-    ensure(
-      between.next() == Some("right"),
+    ensure_eq(between.len(), 2, "a boundary iterator must begin with two tokens")?;
+    ensure_eq(between.next(), Some("left"), "boundary iteration must yield the left token first")?;
+    ensure_eq(between.len(), 1, "yielding left must retain one token")?;
+    ensure_eq(
+      between.next(),
+      Some("right"),
       "boundary iteration must yield the right token second",
     )?;
-    ensure(between.next().is_none(), "an exhausted boundary iterator must stay empty")?;
+    ensure_eq(between.next(), None, "an exhausted boundary iterator must stay empty")?;
     let mapped = TokenAtOffset::Between(1_u8, 2_u8).map(u16::from).collect::<Vec<_>>();
-    ensure(mapped == vec![1_u16, 2_u16], "mapping must preserve boundary order")
+    ensure_eq(mapped.to_owned(), vec![1_u16, 2_u16], "mapping must preserve boundary order")
+      .map(drop)
+      .map_err(TestError::from)
   }
 
   #[test]
-  fn walk_event_mapping_preserves_enter_leave_polarity() -> Result<(), TestFailure> {
-    ensure(
-      WalkEvent::Enter(2_u8).map(u16::from) == WalkEvent::Enter(2_u16),
+  fn walk_event_mapping_preserves_enter_leave_polarity() -> Result<(), TestError> {
+    ensure_eq(
+      WalkEvent::Enter(2_u8).map(u16::from),
+      WalkEvent::Enter(2_u16),
       "enter mapping must remain Enter",
     )?;
-    ensure(
-      WalkEvent::Leave(3_u8).map(u16::from) == WalkEvent::Leave(3_u16),
+    ensure_eq(
+      WalkEvent::Leave(3_u8).map(u16::from),
+      WalkEvent::Leave(3_u16),
       "leave mapping must remain Leave",
     )
+    .map(drop)
+    .map_err(TestError::from)
   }
 }

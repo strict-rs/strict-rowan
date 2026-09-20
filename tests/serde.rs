@@ -5,11 +5,29 @@ use rowan::Language;
 use rowan::SyntaxKind as RawSyntaxKind;
 use rowan::SyntaxNode;
 use serde_json::json;
-use strict_test_support::TestFailure;
-use strict_test_support::ensure;
+use strict_test_support::ComparisonFailure;
+use strict_test_support::PredicateFailure;
+use strict_test_support::ResultFailure;
 use strict_test_support::ensure_eq;
 use strict_test_support::ensure_ok;
-use strict_test_support::ensure_some;
+use strict_test_support::ensure_that;
+
+/// Native construction, serialization, and wire-contract assertion failures.
+#[derive(Debug, thiserror::Error)]
+enum TestError {
+  /// A syntax fixture failed to build.
+  #[error(transparent)]
+  Build(#[from] ResultFailure<rowan::BuildError>),
+  /// The complete syntax tree failed to serialize.
+  #[error(transparent)]
+  Serialize(#[from] ResultFailure<serde_json::Error>),
+  /// The serialized document differed from the wire contract.
+  #[error(transparent)]
+  Wire(#[from] ComparisonFailure<serde_json::Value, serde_json::Value>),
+  /// A node or token acquired fields belonging to the other variant.
+  #[error(transparent)]
+  Shape(#[from] PredicateFailure<(serde_json::Value, serde_json::Value)>),
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum TestKind {
@@ -49,7 +67,7 @@ impl Language for TestLanguage {
 }
 
 #[test]
-fn serde_feature_serializes_nested_nodes_tokens_and_empty_nodes() -> Result<(), TestFailure> {
+fn serde_feature_serializes_nested_nodes_tokens_and_empty_nodes() -> Result<(), TestError> {
   let mut builder = GreenNodeBuilder::new();
   builder.start_node(TestLanguage::kind_to_raw(TestKind::Root));
   ensure_ok(
@@ -97,23 +115,26 @@ fn serde_feature_serializes_nested_nodes_tokens_and_empty_nodes() -> Result<(), 
     ]
   });
 
-  ensure_eq(
-    &actual,
-    &expected,
+  let wire = ensure_eq(
+    actual,
+    expected,
     "serialization must preserve the complete node and token wire contract",
   )?;
-  let root_object = ensure_some(actual.as_object(), "the serialized root must be an object")?;
-  ensure(!root_object.contains_key("text"), "nodes must never acquire token-only text fields")?;
-  let children = ensure_some(
-    root_object.get("children").and_then(serde_json::Value::as_array),
-    "the serialized root must expose its child array",
-  )?;
-  let first_token = ensure_some(
-    children.first().and_then(serde_json::Value::as_object),
-    "the first child must be a token object",
-  )?;
-  ensure(
-    !first_token.contains_key("children"),
-    "tokens must never acquire node-only children fields",
+  ensure_that(
+    wire,
+    "nodes must omit token text fields and tokens must omit node children fields",
+    |(actual, _)| {
+      actual.as_object().is_some_and(|root| {
+        !root.contains_key("text")
+          && root
+            .get("children")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|children| children.first())
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(|token| !token.contains_key("children"))
+      })
+    },
   )
+  .map(drop)
+  .map_err(TestError::from)
 }

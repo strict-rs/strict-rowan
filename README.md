@@ -1,3 +1,5 @@
+<!-- Do not edit; generated file. -->
+
 # Rowan
 
 [![docs.rs](https://docs.rs/rowan/badge.svg)](https://docs.rs/rowan/)

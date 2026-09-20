@@ -287,13 +287,104 @@ pub mod support {
 
 #[cfg(test)]
 mod tests {
+  /// Native optional test node retained on both sides of a comparison.
+  type OptionalTestNode = Option<SyntaxNode<TestLanguage>>;
+  /// Native optional test token retained on both sides of a comparison.
+  type OptionalTestToken = Option<crate::SyntaxToken<TestLanguage>>;
+  /// Native optional other pointer retained on both sides of a comparison.
+  type OptionalOtherPointer = Option<AstPtr<OtherNode>>;
+  /// Native node resolution retained on both sides of a comparison.
+  type NodeResolution = Result<Option<SyntaxNode<TestLanguage>>, ResolveError>;
+
+  /// Native fixture and assertion failures for this module.
+  #[derive(Debug, thiserror::Error)]
+  enum TestError {
+    /// Native condition assertion or fixture failure.
+    #[error(transparent)]
+    Condition(#[from] ConditionFailure),
+    /// Native green assertion or fixture failure.
+    #[error(transparent)]
+    Green(#[from] ResultFailure<crate::GreenError>),
+    /// Native resolve assertion or fixture failure.
+    #[error(transparent)]
+    Resolve(#[from] ResultFailure<ResolveError>),
+    /// Native clone assertion or fixture failure.
+    #[error(transparent)]
+    Clone(#[from] ResultFailure<AstError>),
+    /// Native node assertion or fixture failure.
+    #[error(transparent)]
+    Node(#[from] OptionFailure<SyntaxNode<TestLanguage>>),
+    /// Native good node assertion or fixture failure.
+    #[error(transparent)]
+    GoodNode(#[from] OptionFailure<GoodNode>),
+    /// Native other node assertion or fixture failure.
+    #[error(transparent)]
+    OtherNode(#[from] OptionFailure<OtherNode>),
+    /// Native good pointer assertion or fixture failure.
+    #[error(transparent)]
+    GoodPointer(#[from] OptionFailure<AstPtr<GoodNode>>),
+    /// Native faulty pointer assertion or fixture failure.
+    #[error(transparent)]
+    FaultyPointer(#[from] OptionFailure<AstPtr<FaultyNode>>),
+    /// Native token assertion or fixture failure.
+    #[error(transparent)]
+    Token(#[from] OptionFailure<crate::SyntaxToken<TestLanguage>>),
+    /// Native node comparison assertion or fixture failure.
+    #[error(transparent)]
+    NodeComparison(#[from] ComparisonFailure<SyntaxNode<TestLanguage>, SyntaxNode<TestLanguage>>),
+    /// Native optional node assertion or fixture failure.
+    #[error(transparent)]
+    OptionalNode(#[from] ComparisonFailure<OptionalTestNode, OptionalTestNode>),
+    /// Native text assertion or fixture failure.
+    #[error(transparent)]
+    Text(#[from] ComparisonFailure<String, String>),
+    /// Native kind assertion or fixture failure.
+    #[error(transparent)]
+    Kind(#[from] ComparisonFailure<SyntaxKind, SyntaxKind>),
+    /// Native count assertion or fixture failure.
+    #[error(transparent)]
+    Count(#[from] ComparisonFailure<usize, usize>),
+    /// Native optional token assertion or fixture failure.
+    #[error(transparent)]
+    OptionalToken(#[from] ComparisonFailure<OptionalTestToken, OptionalTestToken>),
+    /// Native range assertion or fixture failure.
+    #[error(transparent)]
+    Range(#[from] ComparisonFailure<crate::TextRange, crate::TextRange>),
+    /// Native pointer assertion or fixture failure.
+    #[error(transparent)]
+    Pointer(#[from] ComparisonFailure<SyntaxNodePtr<TestLanguage>, SyntaxNodePtr<TestLanguage>>),
+    /// Native hash assertion or fixture failure.
+    #[error(transparent)]
+    Hash(#[from] ComparisonFailure<u64, u64>),
+    /// Native optional pointer assertion or fixture failure.
+    #[error(transparent)]
+    OptionalPointer(#[from] ComparisonFailure<OptionalOtherPointer, OptionalOtherPointer>),
+    /// Native typed pointer assertion or fixture failure.
+    #[error(transparent)]
+    TypedPointer(#[from] ComparisonFailure<AstPtr<GoodNode>, AstPtr<GoodNode>>),
+    /// Native resolution assertion or fixture failure.
+    #[error(transparent)]
+    Resolution(#[from] ComparisonFailure<NodeResolution, NodeResolution>),
+    /// Native text predicate assertion or fixture failure.
+    #[error(transparent)]
+    TextPredicate(#[from] PredicateFailure<String>),
+    /// Native clone rejection assertion or fixture failure.
+    #[error(transparent)]
+    CloneRejection(#[from] PredicateFailure<Result<FaultyNode, AstError>>),
+  }
+
   use std::collections::HashSet;
 
-  use strict_test_support::TestFailure;
+  use strict_test_support::ComparisonFailure;
+  use strict_test_support::ConditionFailure;
+  use strict_test_support::OptionFailure;
+  use strict_test_support::PredicateFailure;
+  use strict_test_support::ResultFailure;
   use strict_test_support::ensure;
   use strict_test_support::ensure_eq;
   use strict_test_support::ensure_ok;
   use strict_test_support::ensure_some;
+  use strict_test_support::ensure_that;
 
   use super::AstError;
   use super::AstNode;
@@ -311,7 +402,7 @@ mod tests {
   use crate::test_support::typed_token_root;
 
   /// Consistent typed wrapper accepting one const-selected syntax kind.
-  #[derive(Clone, PartialEq, Eq)]
+  #[derive(Debug, Clone, PartialEq, Eq)]
   struct TestNode<const KIND: u16>(SyntaxNode<TestLanguage>);
 
   impl<const KIND: u16> AstNode for TestNode<KIND> {
@@ -337,6 +428,7 @@ mod tests {
   type OtherNode = TestNode<9>;
 
   /// Deliberately inconsistent wrapper used to validate typed clone failure.
+  #[derive(Debug)]
   struct FaultyNode(SyntaxNode<TestLanguage>);
 
   impl AstNode for FaultyNode {
@@ -356,7 +448,7 @@ mod tests {
   }
 
   /// Build a typed root with one node child containing one token.
-  fn tree(child_kind: u16, text: &str) -> Result<SyntaxNode<TestLanguage>, TestFailure> {
+  fn tree(child_kind: u16, text: &str) -> Result<SyntaxNode<TestLanguage>, ResultFailure<crate::GreenError>> {
     let token = ensure_ok(GreenToken::new(SyntaxKind(2), text), "the AST token fixture must allocate")?;
     let child = ensure_ok(
       GreenNode::new(SyntaxKind(child_kind), [GreenElement::from(token)]),
@@ -370,7 +462,7 @@ mod tests {
   }
 
   #[test]
-  fn syntax_pointer_resolves_only_roots_with_equivalent_subtrees() -> Result<(), TestFailure> {
+  fn syntax_pointer_resolves_only_roots_with_equivalent_subtrees() -> Result<(), TestError> {
     let root = tree(1, "same")?;
     let child = ensure_some(root.first_child(), "the source child must exist")?;
     let pointer = SyntaxNodePtr::new(&child);
@@ -378,36 +470,46 @@ mod tests {
       ensure_ok(pointer.resolve(&root), "the pointer must accept the correct root")?,
       "the source pointer must resolve",
     )?;
-    ensure_eq(&resolved, &child, "resolution must return the original location")?;
+    ensure_eq(
+      resolved.to_owned(),
+      child.to_owned(),
+      "resolution must return the original location",
+    )?;
 
     let equivalent = tree(1, "same")?;
-    ensure(
-      ensure_ok(pointer.resolve(&equivalent), "an equivalent root must be valid")?.is_some(),
+    ensure_some(
+      ensure_ok(pointer.resolve(&equivalent), "an equivalent root must be valid")?,
       "a separately allocated equivalent tree must resolve",
     )?;
     let non_equivalent = tree(1, "else")?;
-    ensure(
-      ensure_ok(pointer.resolve(&non_equivalent), "a non-equivalent root remains a valid argument")?.is_none(),
+    ensure_eq(
+      ensure_ok(pointer.resolve(&non_equivalent), "a non-equivalent root remains a valid argument")?,
+      None,
       "same-kind and same-range but different content must not resolve",
     )?;
     let wrong_kind = tree(3, "same")?;
-    ensure(
-      ensure_ok(pointer.resolve(&wrong_kind), "a wrong-kind tree remains a valid argument")?.is_none(),
+    ensure_eq(
+      ensure_ok(pointer.resolve(&wrong_kind), "a wrong-kind tree remains a valid argument")?,
+      None,
       "a wrong-kind location must not resolve",
     )?;
     let absent_range = tree(1, "")?;
-    ensure(
-      ensure_ok(pointer.resolve(&absent_range), "a shorter tree remains a valid argument")?.is_none(),
+    ensure_eq(
+      ensure_ok(pointer.resolve(&absent_range), "a shorter tree remains a valid argument")?,
+      None,
       "an absent source range must not resolve",
     )?;
-    ensure(
-      pointer.resolve(&child) == Err(ResolveError::RootHasParent),
+    ensure_eq(
+      pointer.resolve(&child),
+      Err(ResolveError::RootHasParent),
       "a non-root argument must be rejected distinctly",
     )
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   #[test]
-  fn ast_pointer_and_clone_preserve_typed_success_and_failure() -> Result<(), TestFailure> {
+  fn ast_pointer_and_clone_preserve_typed_success_and_failure() -> Result<(), TestError> {
     let root = tree(1, "value")?;
     let child = ensure_some(root.first_child(), "the typed child must exist")?;
     let good = ensure_some(GoodNode::cast(child.clone()), "the good wrapper must accept kind one")?;
@@ -416,79 +518,95 @@ mod tests {
       ensure_ok(pointer.resolve(&root), "the typed pointer must accept the root")?,
       "the typed pointer must resolve",
     )?;
-    ensure_eq(resolved.syntax(), good.syntax(), "typed resolution must retain the syntax location")?;
-    let cloned = ensure_ok(good.clone_subtree(), "a consistent AST wrapper must clone")?;
-    ensure(cloned.syntax().parent().is_none(), "an AST clone must be an independent root")?;
     ensure_eq(
-      &cloned.syntax().to_string(),
-      &"value".to_owned(),
+      resolved.syntax().to_owned(),
+      good.syntax().to_owned(),
+      "typed resolution must retain the syntax location",
+    )?;
+    let cloned = ensure_ok(good.clone_subtree(), "a consistent AST wrapper must clone")?;
+    ensure_eq(cloned.syntax().parent(), None, "an AST clone must be an independent root")?;
+    ensure_eq(
+      cloned.syntax().to_string(),
+      "value".to_owned(),
       "an AST clone must preserve subtree text",
     )?;
 
     let faulty = FaultyNode(child);
-    ensure(
-      faulty.clone_subtree().map(|_| ())
-        == Err(AstError::CloneCastRejected {
-          kind: SyntaxKind(1)
-        }),
+    let rejected_clone = ensure_that(
+      faulty.clone_subtree(),
       "a faulty cast implementation must return AstError instead of panicking",
+      |subject| {
+        subject.as_ref().err()
+          == Some(&AstError::CloneCastRejected {
+            kind: SyntaxKind(1)
+          })
+      },
     )?;
     let raw_pointer = pointer.syntax_node_ptr();
-    ensure(
-      raw_pointer.kind() == SyntaxKind(1),
+    ensure_eq(
+      raw_pointer.kind(),
+      SyntaxKind(1),
       "typed pointers must expose their raw pointer kind",
     )?;
-    ensure(
-      raw_pointer.clone().cast::<GoodNode>().is_some(),
+    ensure_some(
+      raw_pointer.clone().cast::<GoodNode>(),
       "pointer casts must accept a compatible wrapper",
     )?;
-    ensure(
-      raw_pointer.cast::<FaultyNode>().is_some(),
+    ensure_some(
+      raw_pointer.cast::<FaultyNode>(),
       "pointer casting is governed by can_cast, independently of a faulty cast body",
     )
+    .map(|final_check| (rejected_clone, final_check))
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   #[test]
-  fn ast_support_helpers_filter_nodes_and_tokens_by_contract() -> Result<(), TestFailure> {
+  fn ast_support_helpers_filter_nodes_and_tokens_by_contract() -> Result<(), TestError> {
     let root = tree(1, "value")?;
-    ensure(
-      support::child::<GoodNode>(&root).is_some(),
+    ensure_some(
+      support::child::<GoodNode>(&root),
       "the child helper must return the first accepted node",
     )?;
     ensure_eq(
-      &support::children::<GoodNode>(&root).count(),
-      &1,
+      support::children::<GoodNode>(&root).count(),
+      1,
       "the children helper must iterate accepted direct nodes",
     )?;
     let child = ensure_some(root.first_child(), "the token parent must exist")?;
-    ensure(
-      support::token(&child, SyntaxKind(2)).is_some(),
+    ensure_some(
+      support::token(&child, SyntaxKind(2)),
       "the token helper must find a matching direct token",
     )?;
-    ensure(
-      support::token(&child, SyntaxKind(9)).is_none(),
+    ensure_eq(
+      support::token(&child, SyntaxKind(9)),
+      None,
       "the token helper must return None for an absent kind",
     )
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   #[test]
-  fn pointer_value_semantics_preserve_kind_range_structure_and_wrapper_type() -> Result<(), TestFailure> {
+  fn pointer_value_semantics_preserve_kind_range_structure_and_wrapper_type() -> Result<(), TestError> {
     let root = tree(1, "value")?;
     let child = ensure_some(root.first_child(), "the pointer source child must exist")?;
     let pointer = SyntaxNodePtr::new(&child);
-    ensure(pointer.kind() == SyntaxKind(1), "the syntax pointer must retain its typed kind")?;
-    ensure(
-      pointer.text_range() == child.text_range(),
+    ensure_eq(pointer.kind(), SyntaxKind(1), "the syntax pointer must retain its typed kind")?;
+    ensure_eq(
+      pointer.text_range(),
+      child.text_range(),
       "the syntax pointer must retain its exact source range",
     )?;
     ensure_eq(
-      &format!("{pointer:?}"),
-      &"SyntaxNodePtr { kind: SyntaxKind(1), range: 0..5 }".to_owned(),
+      format!("{pointer:?}"),
+      "SyntaxNodePtr { kind: SyntaxKind(1), range: 0..5 }".to_owned(),
       "syntax-pointer diagnostics must expose kind and range without exposing storage",
     )?;
     let pointer_clone = pointer.clone();
-    ensure(
-      pointer == pointer_clone,
+    ensure_eq(
+      pointer.to_owned(),
+      pointer_clone.to_owned(),
       "cloning a syntax pointer must preserve complete value identity",
     )?;
     ensure_same_hash(
@@ -497,18 +615,24 @@ mod tests {
       std::hash::Hash::hash,
       "equal syntax pointers must produce equal structural hashes",
     )?;
-    ensure(
-      pointer.clone().cast::<OtherNode>().is_none(),
+    ensure_eq(
+      pointer.clone().cast::<OtherNode>(),
+      None,
       "a syntax pointer must reject an AST wrapper that does not accept its stored kind",
     )?;
 
     let good = ensure_some(GoodNode::cast(child), "the pointer source must cast to GoodNode")?;
     let typed = AstPtr::new(&good);
     let typed_clone = typed.clone();
-    ensure(typed == typed_clone, "cloning an AST pointer must preserve wrapper-typed identity")?;
-    ensure(
-      format!("{typed:?}").contains("SyntaxNodePtr"),
+    ensure_eq(
+      typed.to_owned(),
+      typed_clone.to_owned(),
+      "cloning an AST pointer must preserve wrapper-typed identity",
+    )?;
+    ensure_that(
+      format!("{typed:?}"),
       "AST-pointer diagnostics must expose the underlying syntax pointer",
+      |subject| subject.contains("SyntaxNodePtr"),
     )?;
     let mut pointers = HashSet::new();
     ensure(pointers.insert(typed.clone()), "the first AST pointer must enter a hash set")?;
@@ -516,25 +640,30 @@ mod tests {
       !pointers.insert(typed_clone),
       "an equal cloned AST pointer must not create a second hash-set entry",
     )?;
-    ensure(
-      typed.clone().cast::<OtherNode>().is_none(),
+    ensure_eq(
+      typed.clone().cast::<OtherNode>(),
+      None,
       "an AST pointer must reject an incompatible wrapper cast",
     )?;
     let raw_from_typed: SyntaxNodePtr<TestLanguage> = typed.into();
-    ensure(
-      raw_from_typed == pointer,
+    ensure_eq(
+      raw_from_typed.to_owned(),
+      pointer.to_owned(),
       "converting an AST pointer back to a syntax pointer must preserve its complete value",
     )?;
 
     let alternate_root = typed_token_root(SyntaxKind(0), SyntaxKind(2), "value")?;
-    ensure(
-      ensure_ok(pointer.resolve(&alternate_root), "the alternate root must be a valid root")?.is_none(),
+    ensure_eq(
+      ensure_ok(pointer.resolve(&alternate_root), "the alternate root must be a valid root")?,
+      None,
       "resolution must reject a token where the pointer requires a structurally equivalent node",
     )
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   #[test]
-  fn pointer_equality_distinguishes_kind_range_and_structural_content() -> Result<(), TestFailure> {
+  fn pointer_equality_distinguishes_kind_range_and_structural_content() -> Result<(), TestError> {
     let source_root = tree(1, "value")?;
     let source = ensure_some(source_root.first_child(), "the source pointer node must exist")?;
     let source_pointer = SyntaxNodePtr::new(&source);
@@ -583,15 +712,28 @@ mod tests {
       "the nested pointer must descend through its ancestor",
     )?;
 
-    ensure(
-      (
-        source_pointer == different_kind_pointer,
-        source_pointer == different_range_pointer,
-        source_pointer == different_content_pointer,
-        other.syntax().kind(),
-        nested_resolution.to_string(),
-      ) == (false, false, false, SyntaxKind(9), "value".to_owned()),
-      "syntax-pointer identity must independently include kind, range, structure, and typed wrapper access",
+    strict_test_support::ensure_ne(source_pointer.clone(), different_kind_pointer, "pointer identity must include kind")?;
+    strict_test_support::ensure_ne(
+      source_pointer.clone(),
+      different_range_pointer,
+      "pointer identity must include range",
+    )?;
+    strict_test_support::ensure_ne(
+      source_pointer,
+      different_content_pointer,
+      "pointer identity must include structural content",
+    )?;
+    ensure_eq(
+      other.syntax().kind(),
+      SyntaxKind(9),
+      "the alternate wrapper must preserve its syntax kind",
+    )?;
+    ensure_eq(
+      nested_resolution.to_string(),
+      "value".to_owned(),
+      "nested resolution must select the pointed-to text",
     )
+    .map(drop)
+    .map_err(TestError::from)
   }
 }

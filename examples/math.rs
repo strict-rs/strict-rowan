@@ -161,9 +161,40 @@ fn main() -> Result<(), ExampleError> {
 
 #[cfg(test)]
 mod tests {
+  /// Native fixture and assertion failures for this module.
+  #[derive(Debug, thiserror::Error)]
+  enum TestError {
+    /// Native parser fixture failure.
+    #[error(transparent)]
+    Build(#[from] ResultFailure<rowan::BuildError>),
+    /// Native example assertion or fixture failure.
+    #[error(transparent)]
+    Example(#[from] ResultFailure<super::ExampleError>),
+    /// Native utf8 assertion or fixture failure.
+    #[error(transparent)]
+    Utf8(#[from] ResultFailure<std::string::FromUtf8Error>),
+    /// Native node assertion or fixture failure.
+    #[error(transparent)]
+    Node(#[from] OptionFailure<rowan::SyntaxNode<Lang>>),
+    /// Native token assertion or fixture failure.
+    #[error(transparent)]
+    Token(#[from] OptionFailure<rowan::SyntaxToken<Lang>>),
+    /// Native text assertion or fixture failure.
+    #[error(transparent)]
+    Text(#[from] ComparisonFailure<String, String>),
+    /// Native kind assertion or fixture failure.
+    #[error(transparent)]
+    Kind(#[from] ComparisonFailure<SyntaxKind, SyntaxKind>),
+    /// Native count assertion or fixture failure.
+    #[error(transparent)]
+    Count(#[from] ComparisonFailure<usize, usize>),
+  }
+
   use rowan::NodeOrToken;
-  use strict_test_support::TestFailure;
-  use strict_test_support::ensure;
+  use strict_test_support::ComparisonFailure;
+  use strict_test_support::OptionFailure;
+  use strict_test_support::PredicateFailure;
+  use strict_test_support::ResultFailure;
   use strict_test_support::ensure_eq;
   use strict_test_support::ensure_ok;
   use strict_test_support::ensure_some;
@@ -175,11 +206,11 @@ mod tests {
   use super::write_tree;
 
   #[test]
-  fn parser_preserves_precedence_lossless_text_and_rendered_tree() -> Result<(), TestFailure> {
+  fn parser_preserves_precedence_lossless_text_and_rendered_tree() -> Result<(), TestError> {
     let root = ensure_ok(parse_tokens(documented_tokens()), "the documented tokens must build")?;
     ensure_eq(
-      &root.to_string(),
-      &"1 + 2 * 3 + 4".to_owned(),
+      root.to_string(),
+      "1 + 2 * 3 + 4".to_owned(),
       "the parsed tree must retain every source token",
     )?;
 
@@ -193,63 +224,66 @@ mod tests {
       "    - \"+\" Add\n", "    - \" \" Whitespace\n", "    - \"4\" Number\n",
     );
     ensure_eq(
-      &rendered,
-      &expected.to_owned(),
+      rendered.to_owned(),
+      expected.to_owned(),
       "the documented syntax tree rendering must remain exact",
     )?;
 
     let final_addition = ensure_some(root.children().next(), "the root must contain the final addition")?;
-    ensure(
-      final_addition.kind() == SyntaxKind::Operation,
+    ensure_eq(
+      final_addition.kind(),
+      SyntaxKind::Operation,
       "the final addition must be the root operation",
     )?;
     let left_addition = ensure_some(
       final_addition.children().next(),
       "the final addition must contain its left-hand addition",
     )?;
-    ensure(
-      left_addition.kind() == SyntaxKind::Operation,
+    ensure_eq(
+      left_addition.kind(),
+      SyntaxKind::Operation,
       "the left-hand addition must remain nested under the final addition",
     )?;
     let multiplication = ensure_some(
       left_addition.children().next(),
       "the left-hand addition must contain its multiplication operand",
     )?;
-    ensure(
-      multiplication.kind() == SyntaxKind::Operation,
+    ensure_eq(
+      multiplication.kind(),
+      SyntaxKind::Operation,
       "multiplication must remain nested inside the left-hand addition",
     )
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   #[test]
-  fn parser_wraps_unexpected_values_without_losing_text() -> Result<(), TestFailure> {
+  fn parser_wraps_unexpected_values_without_losing_text() -> Result<(), TestError> {
     let root = ensure_ok(parse_tokens([(SyntaxKind::Add, "+".to_owned())]), "recovery input must build")?;
-    ensure_eq(&root.to_string(), &"+".to_owned(), "an unexpected value token must remain lossless")?;
+    ensure_eq(root.to_string(), "+".to_owned(), "an unexpected value token must remain lossless")?;
     let error = ensure_some(root.children().next(), "an unexpected value must produce an error node")?;
-    ensure(error.kind() == SyntaxKind::Error, "the recovery node must have Error kind")?;
+    ensure_eq(error.kind(), SyntaxKind::Error, "the recovery node must have Error kind")?;
     let token = ensure_some(
       error.children_with_tokens().next().and_then(NodeOrToken::into_token),
       "the error node must retain the unexpected token",
     )?;
-    ensure(token.kind() == SyntaxKind::Add, "the retained token must preserve its Add kind")?;
-    ensure_eq(
-      &token.text().to_owned(),
-      &"+".to_owned(),
-      "the retained token text must remain exact",
-    )?;
+    ensure_eq(token.kind(), SyntaxKind::Add, "the retained token must preserve its Add kind")?;
+    ensure_eq(token.text().to_owned(), "+".to_owned(), "the retained token text must remain exact")?;
 
     let empty = ensure_ok(parse_tokens(std::iter::empty()), "empty input must build")?;
-    ensure(empty.kind() == SyntaxKind::Root, "empty input must still produce a Root node")?;
-    ensure_eq(&empty.to_string(), &String::new(), "empty input must have empty text")?;
+    ensure_eq(empty.kind(), SyntaxKind::Root, "empty input must still produce a Root node")?;
+    ensure_eq(empty.to_string(), String::new(), "empty input must have empty text")?;
     ensure_eq(
-      &empty.children_with_tokens().count(),
-      &0,
+      empty.children_with_tokens().count(),
+      0,
       "empty input must not synthesize an error child",
     )
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   #[test]
-  fn language_maps_unknown_raw_kinds_to_error() -> Result<(), TestFailure> {
-    super::language_support::verify_language::<Lang>()
+  fn language_maps_unknown_raw_kinds_to_error() -> Result<(), PredicateFailure<Vec<(SyntaxKind, SyntaxKind)>>> {
+    super::language_support::verify_language::<Lang>().map(drop)
   }
 }

@@ -77,20 +77,21 @@ where
 
 /// Validate unknown-kind recovery and round trips for one example language.
 #[cfg(test)]
-pub(crate) fn verify_language<LanguageType>() -> Result<(), strict_test_support::TestFailure>
+pub(crate) fn verify_language<LanguageType>() -> Result<
+  Vec<(LanguageType::Kind, LanguageType::Kind)>,
+  strict_test_support::PredicateFailure<Vec<(LanguageType::Kind, LanguageType::Kind)>>,
+>
 where
   LanguageType: DeclaredLanguage,
   LanguageType::Kind: 'static,
 {
-  strict_test_support::ensure(
-    LanguageType::kind_from_raw(rowan::SyntaxKind(u16::MAX)) == LanguageType::FALLBACK,
-    "unknown raw syntax kinds must recover through the declared fallback",
-  )?;
+  let mut outcomes = vec![(LanguageType::kind_from_raw(rowan::SyntaxKind(u16::MAX)), LanguageType::FALLBACK)];
   for kind in LanguageType::DECLARED_KINDS.iter().copied() {
-    strict_test_support::ensure(
-      LanguageType::kind_from_raw(LanguageType::kind_to_raw(kind)) == kind,
-      "every declared example syntax kind must round-trip",
-    )?;
+    outcomes.push((LanguageType::kind_from_raw(LanguageType::kind_to_raw(kind)), kind));
   }
-  Ok(())
+  strict_test_support::ensure_that(
+    outcomes,
+    "unknown kinds must use the fallback and every declared kind must round-trip",
+    |observations| observations.iter().all(|(actual, expected)| actual == expected),
+  )
 }
