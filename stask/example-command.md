@@ -8,18 +8,26 @@ This example adds `just x release-notes -- --since <REF>` without changing the `
 
 ## Add the parser dependency
 
-The empty registry already depends on `template-core` and `template-stask`. Add `bpaf` only when the repository gains its first typed extension parser:
+When adding the first typed extension parser, declare `bpaf` in the root workspace with the same source as `template-core`:
+
+```toml
+[workspace.dependencies]
+bpaf = { version = "0.10.0", git = "https://github.com/strict-rs/strict-bpaf.git", branch = "async", default-features = false }
+```
+
+In `stask/Cargo.toml`, add `bpaf` and `thiserror` for the parser and its typed registration errors, and move `template-core` from dev-dependencies to dependencies for the command handler:
 
 ```toml
 [dependencies]
 bpaf.workspace = true
 template-core.workspace = true
 template-stask.workspace = true
+thiserror.workspace = true
 ```
 
 ## Register the command
 
-Replace the empty body of `stask/src/extensions.rs` with a typed repository-owned command enum and registry:
+Replace the empty registry in `stask/src/extensions.rs` with the parser, command, and handler:
 
 ```rust
 //! Consumer-owned registry for `just x <name>` commands.
@@ -27,21 +35,34 @@ Replace the empty body of `stask/src/extensions.rs` with a typed repository-owne
 use bpaf::Parser as _;
 use bpaf::construct;
 use bpaf::long;
-use template_core::cli::command::CommandSet;
 use template_core::cli::output::plain;
+use template_stask::ExtensionCommandRegistrationError;
+use template_stask::ExtensionCommandSet;
+use template_stask::RegistryError;
 
 /// Arguments accepted by the release-note extension.
 #[derive(Clone, Debug)]
-struct ReleaseNotes {
+pub struct ReleaseNotes {
   /// Base Git reference to compare against.
   since: String,
 }
 
 /// Every repository-specific extension command.
 #[derive(Clone, Debug)]
-enum ProjectCommand {
+pub enum ProjectCommand {
   /// Generate release notes from Git history.
   ReleaseNotes(ReleaseNotes),
+}
+
+/// Registration failures retain the parser or registry that was rejected.
+#[derive(Debug, thiserror::Error)]
+pub enum RegistrationError {
+  /// The release-note parser could not be registered.
+  #[error(transparent)]
+  Parser(Box<ExtensionCommandRegistrationError<ReleaseNotes, ProjectCommand>>),
+  /// The extension router could not be built.
+  #[error(transparent)]
+  Registry(Box<RegistryError<ProjectCommand>>),
 }
 
 /// Build the repository extension registry.
@@ -49,7 +70,7 @@ enum ProjectCommand {
 /// # Errors
 ///
 /// Returns a typed metadata or duplicate-name error before runner construction.
-pub fn commands() -> template_stask::Result<CommandSet> {
+pub fn commands() -> Result<ExtensionCommandSet, RegistrationError> {
   let since = long("since")
     .help("Base Git reference to compare against")
     .argument::<String>("REF")
@@ -63,10 +84,11 @@ pub fn commands() -> template_stask::Result<CommandSet> {
     "Generate release notes from Git history",
     options,
     ProjectCommand::ReleaseNotes,
-  )?;
+  )
+  .map_err(|error| RegistrationError::Parser(Box::new(error)))?;
 
   template_stask::registry(
-    "repository extensions",
+    "strict-rowan extensions",
     vec![release_notes],
     |command, context| match command {
       ProjectCommand::ReleaseNotes(ReleaseNotes {
@@ -77,6 +99,7 @@ pub fn commands() -> template_stask::Result<CommandSet> {
       ))),
     },
   )
+  .map_err(RegistrationError::Registry)
 }
 ```
 

@@ -1,8 +1,8 @@
 [package]
 name = "rowan"
 version.workspace = true
-authors = ["Aleksey Kladov <aleksey.kladov@gmail.com>", "Takumi Shimada <hello@takumi.earth"]
-repository = "https://github.com/strict-rs/strict-rowan"
+authors = { workspace = true }
+repository = { workspace = true }
 license.workspace = true
 description = "Library for generic lossless syntax trees"
 keywords = ["cst", "lossless", "parser", "syntax-tree"]
@@ -31,57 +31,47 @@ strict-test-support = { workspace = true, default-features = false }
 [features]
 serde = ["dep:serde", "text-size/serde"]
 
+[lints]
+workspace = true
+
 [workspace]
 members = [".", "stask"]
 resolver = "3"
 
 [workspace.package]
-authors      = ["Aleksey Kladov <aleksey.kladov@gmail.com>", "Takumi Shimada <hello@takumi.earth"]
+authors      = ["Aleksey Kladov <aleksey.kladov@gmail.com>", "Takumi Shimada <hello@takumi.earth>"]
 edition = "2024"
 version = "0.17.0"
 publish = false
 license      = "MIT OR Apache-2.0"
 license-file = "LICENSE-MIT or LICENSE-APACHE"
-rust-version = "1.98"
-homepage     = "https://github.com/strict-rs/strict-rowan"
+rust-version = "1.100"
 repository   = "https://github.com/strict-rs/strict-rowan"
+readme = "README.md"
 
 [workspace.dependencies]
-rustc-hash = "2.1.3"
-hashbrown = { version = "0.17.1", default-features = false }
+rustc-hash = "2.1.4"
+hashbrown = { version = "0.17.2", default-features = false }
 text-size = "1.1.1"
 countme = "3.0.1"
 ecow = { version = "0.3.1", default-features = false }
 m_lexer = "0.0.4"
 serde = { version = "1", default-features = false }
 serde_json = { version = "1", default-features = false }
-triomphe = { version = "0.1.16", default-features = false }
+triomphe = { version = "0.1.17", default-features = false }
 
-tracing = { version = "0.4.0", git = "https://github.com/strict-rs/strict-tracing.git", branch = "strict"}
-tracing-subscriber = { version = "0.4.0", git = "https://github.com/strict-rs/strict-tracing.git", branch = "strict"}
-
-bpaf = { version = "0.10", default-features = false, git = "https://github.com/strict-rs/strict-bpaf.git", branch = "async"}
-template-core = { version = "0.3.0", git = "https://github.com/earthlings-dev/template-rs.git", branch = "main"}
-template-stask = { version = "0.3.0", git = "https://github.com/earthlings-dev/template-rs.git", branch = "main"}
-trybuild = { version = "1", git = "https://github.com/strict-rs/strict-trybuild.git", branch = "strict"}
-strict-test-support = { version = "0.1.0", default-features = false, git = "https://github.com/earthlings-dev/strict-test-support-rs.git", branch = "main"}
-snapbox = { version = "1.2", features = ["diff"], default-features = false }
-anstyle = "1"
-cargo_metadata = "0.23"
-globset = "0.4"
-ignore = "0.4"
-parking_lot = "0.12"
-proc-macro2 = { version = "1", features = ["span-locations"] }
-proptest = { version = "2", features = ["std", "strict-test"], default-features = false, git = "https://github.com/strict-rs/strict-proptest.git", branch = "strict"}
-syn = { version = "3", features = ["full", "visit"] }
-thiserror = { version = "2", git = "https://github.com/strict-rs/strict-thiserror.git", branch = "strict" }
-thiserror-impl = {  version = "2.1.0", git = "https://github.com/strict-rs/strict-thiserror.git", branch = "strict" }
-toml = "1.1"
-toml_edit = "0.25"
+template-core = { version = "0.5.1", git = "https://github.com/earthlings-dev/template-rs.git", branch = "main"}
+template-stask = { version = "0.5.1", git = "https://github.com/earthlings-dev/template-rs.git", branch = "main"}
+strict-standard = { version = "0.1.0", git = "https://github.com/earthlings-dev/strict-standard-rs.git", branch = "main"}
+strict-test-support = { version = "0.1.1", default-features = false, git = "https://github.com/earthlings-dev/strict-test-support-rs.git", branch = "main"}
+proptest = { version = "2.1.0", features = ["std", "strict-test"], default-features = false, git = "https://github.com/strict-rs/strict-proptest.git", branch = "strict"}
+thiserror = { version = "2.1.0", git = "https://github.com/strict-rs/strict-thiserror.git", branch = "strict" }
 
 [patch.crates-io]
 thiserror = {  version = "2.1.0", git = "https://github.com/strict-rs/strict-thiserror.git", branch = "strict" }
 thiserror-impl = {  version = "2.1.0", git = "https://github.com/strict-rs/strict-thiserror.git", branch = "strict" }
+rowan = { path = "." }
+proc-macro2 = { version = "1.0.107", git = "https://github.com/strict-rs/strict-proc-macro.git", branch = "master" }
 
 [patch."https://github.com/strict-rs/strict-rowan.git"]
 rowan = { path = "." }

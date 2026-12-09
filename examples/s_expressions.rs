@@ -7,18 +7,27 @@
 //!
 //! It's suggested to read the conceptual overview of the design
 //! alongside this tutorial:
-//! https://rust-analyzer.github.io/book/contributing/syntax.html
+//! <https://rust-analyzer.github.io/book/contributing/syntax.html>
 
+use std::fmt;
 use std::io;
-use std::io::Write;
+use std::io::Write as _;
 
 use rowan::BuildError;
+use rowan::CursorError;
+use rowan::Language as _;
 use thiserror::Error;
 
+/// Failure to build or print the example results.
 #[derive(Debug, Error)]
 enum ExampleError {
+  /// The syntax tree could not be built.
   #[error(transparent)]
   Build(#[from] BuildError),
+  /// A step through the syntax tree failed.
+  #[error(transparent)]
+  Cursor(#[from] CursorError),
+  /// The results could not be written.
   #[error(transparent)]
   Io(#[from] io::Error),
 }
@@ -30,154 +39,168 @@ language_support::define_language!(Lang, SyntaxKind, Error, [
   LeftParen, RightParen, Word, Whitespace, Error, List, Atom, Root,
 ]);
 
-/// GreenNode is an immutable tree, which is cheap to change,
+/// `GreenNode` is an immutable tree, which is cheap to change,
 /// but doesn't contain offsets and parent pointers.
 use rowan::GreenNode;
-/// You can construct GreenNodes by hand, but a builder
+/// You can construct `GreenNodes` by hand, but a builder
 /// is helpful for top-down parsers: it maintains a stack
 /// of currently in-progress nodes
 use rowan::GreenNodeBuilder;
 
+/// Syntax errors recorded while the parser recovers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ParseError {
+  /// A `)` without a matching `(`.
   UnmatchedRightParen,
+  /// A `(` still open at the end of input.
   MissingRightParen,
 }
 
 /// The parse results are stored as a "green tree".
 /// We'll discuss working with the results later
 struct Parse {
+  /// Immutable tree covering the complete input.
   green_node: GreenNode,
+  /// Syntax errors in source order.
   errors:     Vec<ParseError>,
 }
 
 /// Now, let's write a parser.
+struct Parser {
+  /// input tokens, including whitespace,
+  /// in *reverse* order.
+  tokens:  Vec<(SyntaxKind, String)>,
+  /// the in-progress tree.
+  builder: GreenNodeBuilder<'static>,
+  /// the list of syntax errors we've accumulated
+  /// so far.
+  errors:  Vec<ParseError>,
+}
+
+/// The outcome of parsing a single S-expression
+enum SexpRes {
+  /// An S-expression (i.e. an atom, or a list) was successfully parsed
+  Ok,
+  /// Nothing was parsed, as no significant tokens remained
+  Eof,
+  /// An unexpected ')' was found
+  RParen,
+}
+
+impl Parser {
+  /// Parse the complete input into a root node.
+  fn parse(mut self) -> Result<Parse, BuildError> {
+    self.builder.start_node(SyntaxKind::Root.into())?;
+    while self.parse_root_item()? {}
+    self.skip_ws()?;
+    self.builder.finish_node()?;
+
+    Ok(Parse {
+      green_node: self.builder.finish()?,
+      errors:     self.errors,
+    })
+  }
+
+  /// Parse or recover one root-level expression and report whether parsing should continue.
+  fn parse_root_item(&mut self) -> Result<bool, BuildError> {
+    match self.sexp()? {
+      SexpRes::Eof => Ok(false),
+      SexpRes::RParen => {
+        self.builder.start_node(SyntaxKind::Error.into())?;
+        self.errors.push(ParseError::UnmatchedRightParen);
+        self.bump()?;
+        self.builder.finish_node()?;
+        Ok(true)
+      }
+      SexpRes::Ok => Ok(true),
+    }
+  }
+
+  /// Parse a parenthesized list, starting at its `(`.
+  fn list(&mut self) -> Result<(), BuildError> {
+    self.builder.start_node(SyntaxKind::List.into())?;
+    self.bump()?;
+    while self.parse_list_item()? {}
+    self.builder.finish_node()
+  }
+
+  /// Parse one list item and report whether the current list remains open.
+  fn parse_list_item(&mut self) -> Result<bool, BuildError> {
+    match self.sexp()? {
+      SexpRes::Eof => {
+        self.errors.push(ParseError::MissingRightParen);
+        Ok(false)
+      }
+      SexpRes::RParen => {
+        self.bump()?;
+        Ok(false)
+      }
+      SexpRes::Ok => Ok(true),
+    }
+  }
+
+  /// Parse one S-expression after any leading whitespace.
+  fn sexp(&mut self) -> Result<SexpRes, BuildError> {
+    self.skip_ws()?;
+    let kind = match self.current() {
+      None => return Ok(SexpRes::Eof),
+      Some(SyntaxKind::RightParen) => return Ok(SexpRes::RParen),
+      Some(kind) => kind,
+    };
+    match kind {
+      SyntaxKind::LeftParen => self.list()?,
+      SyntaxKind::Word => {
+        self.builder.start_node(SyntaxKind::Atom.into())?;
+        self.bump()?;
+        self.builder.finish_node()?;
+      }
+      SyntaxKind::Error => self.bump()?,
+      SyntaxKind::Whitespace => self.skip_ws()?,
+      SyntaxKind::RightParen => return Ok(SexpRes::RParen),
+      SyntaxKind::List | SyntaxKind::Atom | SyntaxKind::Root => {
+        self.builder.start_node(SyntaxKind::Error.into())?;
+        self.bump()?;
+        self.builder.finish_node()?;
+      }
+    }
+    Ok(SexpRes::Ok)
+  }
+
+  /// Advance one token, adding it to the current branch of the tree builder.
+  fn bump(&mut self) -> Result<(), BuildError> {
+    if let Some((kind, text)) = self.tokens.pop() {
+      self.builder.token(kind.into(), text.as_str())?;
+    }
+    Ok(())
+  }
+
+  /// Peek at the first unprocessed token
+  fn current(&self) -> Option<SyntaxKind> {
+    self.tokens.last().map(|&(kind, _)| kind)
+  }
+
+  /// Move any whitespace at the current position into the tree.
+  fn skip_ws(&mut self) -> Result<(), BuildError> {
+    while self.current() == Some(SyntaxKind::Whitespace) {
+      self.bump()?;
+    }
+    Ok(())
+  }
+}
+
+/// Run the parser over a complete input.
 /// Syntax diagnostics remain successful parse outcomes, while builder protocol and allocation
 /// failures propagate separately.
+#[allow(
+  clippy::single_call_fn,
+  reason = "This function lexes and parses one input. The parser tests call it directly."
+)]
 fn parse(text: &str) -> Result<Parse, BuildError> {
-  struct Parser {
-    /// input tokens, including whitespace,
-    /// in *reverse* order.
-    tokens:  Vec<(SyntaxKind, String)>,
-    /// the in-progress tree.
-    builder: GreenNodeBuilder<'static>,
-    /// the list of syntax errors we've accumulated
-    /// so far.
-    errors:  Vec<ParseError>,
-  }
-
-  /// The outcome of parsing a single S-expression
-  enum SexpRes {
-    /// An S-expression (i.e. an atom, or a list) was successfully parsed
-    Ok,
-    /// Nothing was parsed, as no significant tokens remained
-    Eof,
-    /// An unexpected ')' was found
-    RParen,
-  }
-
-  impl Parser {
-    fn parse(mut self) -> Result<Parse, BuildError> {
-      self.builder.start_node(SyntaxKind::Root.into());
-      while self.parse_root_item()? {}
-      self.skip_ws()?;
-      self.builder.finish_node()?;
-
-      Ok(Parse {
-        green_node: self.builder.finish()?,
-        errors:     self.errors,
-      })
-    }
-
-    /// Parse or recover one root-level expression and report whether parsing should continue.
-    fn parse_root_item(&mut self) -> Result<bool, BuildError> {
-      match self.sexp()? {
-        SexpRes::Eof => Ok(false),
-        SexpRes::RParen => {
-          self.builder.start_node(SyntaxKind::Error.into());
-          self.errors.push(ParseError::UnmatchedRightParen);
-          self.bump()?;
-          self.builder.finish_node()?;
-          Ok(true)
-        }
-        SexpRes::Ok => Ok(true),
-      }
-    }
-
-    fn list(&mut self) -> Result<(), BuildError> {
-      self.builder.start_node(SyntaxKind::List.into());
-      self.bump()?;
-      while self.parse_list_item()? {}
-      self.builder.finish_node()
-    }
-
-    /// Parse one list item and report whether the current list remains open.
-    fn parse_list_item(&mut self) -> Result<bool, BuildError> {
-      match self.sexp()? {
-        SexpRes::Eof => {
-          self.errors.push(ParseError::MissingRightParen);
-          Ok(false)
-        }
-        SexpRes::RParen => {
-          self.bump()?;
-          Ok(false)
-        }
-        SexpRes::Ok => Ok(true),
-      }
-    }
-
-    fn sexp(&mut self) -> Result<SexpRes, BuildError> {
-      self.skip_ws()?;
-      let kind = match self.current() {
-        None => return Ok(SexpRes::Eof),
-        Some(SyntaxKind::RightParen) => return Ok(SexpRes::RParen),
-        Some(kind) => kind,
-      };
-      match kind {
-        SyntaxKind::LeftParen => self.list()?,
-        SyntaxKind::Word => {
-          self.builder.start_node(SyntaxKind::Atom.into());
-          self.bump()?;
-          self.builder.finish_node()?;
-        }
-        SyntaxKind::Error => self.bump()?,
-        SyntaxKind::Whitespace => self.skip_ws()?,
-        SyntaxKind::RightParen => return Ok(SexpRes::RParen),
-        SyntaxKind::List | SyntaxKind::Atom | SyntaxKind::Root => {
-          self.builder.start_node(SyntaxKind::Error.into());
-          self.bump()?;
-          self.builder.finish_node()?;
-        }
-      }
-      Ok(SexpRes::Ok)
-    }
-
-    /// Advance one token, adding it to the current branch of the tree builder.
-    fn bump(&mut self) -> Result<(), BuildError> {
-      if let Some((kind, text)) = self.tokens.pop() {
-        self.builder.token(kind.into(), text.as_str())?;
-      }
-      Ok(())
-    }
-
-    /// Peek at the first unprocessed token
-    fn current(&self) -> Option<SyntaxKind> {
-      self.tokens.last().map(|(kind, _)| *kind)
-    }
-
-    fn skip_ws(&mut self) -> Result<(), BuildError> {
-      while self.current() == Some(SyntaxKind::Whitespace) {
-        self.bump()?;
-      }
-      Ok(())
-    }
-  }
-
   let mut tokens = lex(text);
   tokens.reverse();
   Parser {
     tokens,
-    builder: GreenNodeBuilder::new(),
+    builder: GreenNodeBuilder::new()?,
     errors: Vec::new(),
   }
   .parse()
@@ -185,25 +208,33 @@ fn parse(text: &str) -> Result<Parse, BuildError> {
 
 /// To work with the parse results we need a view into the
 /// green tree - the Syntax tree.
-/// It is also immutable, like a GreenNode,
+/// It is also immutable, like a `GreenNode`,
 /// but it contains parent pointers, offsets, and
 /// has identity semantics.
 type SyntaxNode = rowan::SyntaxNode<Lang>;
+/// Syntax token of the S-expression language.
 type SyntaxToken = rowan::SyntaxToken<Lang>;
-type SyntaxElement = rowan::SyntaxElement<Lang>;
 
 impl Parse {
-  fn syntax(&self) -> SyntaxNode {
+  /// View the green tree as a syntax tree.
+  /// Every cursor is a small allocation, so moving through the tree can fail.
+  fn syntax(&self) -> Result<SyntaxNode, CursorError> {
     SyntaxNode::new_root(self.green_node.clone())
   }
 
+  /// Borrow the recorded syntax errors.
   fn errors(&self) -> &[ParseError] {
     &self.errors
   }
+
+  /// View the syntax tree as a typed AST root.
+  fn root(&self) -> Result<Option<Root>, CursorError> {
+    self.syntax().map(Root::cast)
+  }
 }
 
-impl std::fmt::Debug for Parse {
-  fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for Parse {
+  fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
     formatter
       .debug_struct("Parse")
       .field("green_node", &self.green_node)
@@ -231,6 +262,11 @@ macro_rules! ast_node {
     struct $ast(SyntaxNode);
 
     impl $ast {
+      /// Wrap a syntax node of the matching kind.
+      #[allow(
+        clippy::single_call_fn,
+        reason = "This function checks a node's kind before wrapping it."
+      )]
       fn cast(node: SyntaxNode) -> Option<Self> {
         if node.kind() == SyntaxKind::$kind {
           Some(Self(node))
@@ -246,108 +282,114 @@ ast_node!(Root, Root);
 ast_node!(Atom, Atom);
 ast_node!(List, List);
 
+/// One expression: an atom or a list.
 enum Sexp {
+  /// Number or operator.
   Atom(Atom),
+  /// Parenthesized operation.
   List(List),
 }
 
 impl Sexp {
+  /// Wrap an atom or list node.
+  #[allow(
+    clippy::single_call_fn,
+    reason = "This function tries both expression types for one node."
+  )]
   fn cast(node: SyntaxNode) -> Option<Self> {
-    if let Some(atom) = Atom::cast(node.clone()) {
-      Some(Self::Atom(atom))
-    } else {
-      List::cast(node).map(Self::List)
-    }
+    Atom::cast(node.clone())
+      .map(Self::Atom)
+      .or_else(|| List::cast(node).map(Self::List))
   }
 
-  fn eval(&self) -> Option<i64> {
-    match self {
-      Self::Atom(atom) => atom.eval(),
-      Self::List(list) => list.eval(),
+  /// Evaluate the expression, or return `None` when it has no value.
+  fn eval(&self) -> Result<Option<i64>, CursorError> {
+    match *self {
+      Self::Atom(ref atom) => atom.eval(),
+      Self::List(ref list) => list.eval(),
     }
   }
 }
 
-impl Root {
-  fn sexps(&self) -> impl Iterator<Item = Sexp> + '_ {
-    self
-      .0
-      .children_with_tokens()
-      .filter_map(SyntaxElement::into_node)
-      .filter_map(Sexp::cast)
-  }
+/// Iterate over the expressions directly inside a root or list node.
+fn sexps(parent: &SyntaxNode) -> impl Iterator<Item = Result<Sexp, CursorError>> + use<> {
+  parent.children().filter_map(|step| step.map(Sexp::cast).transpose())
 }
 
+/// Evaluate the next expression of a list, or return `None` when it is missing or has no value.
+fn operand(mut items: impl Iterator<Item = Result<Sexp, CursorError>>) -> Result<Option<i64>, CursorError> {
+  items.next().transpose()?.map_or(Ok(None), |sexp| sexp.eval())
+}
+
+/// Arithmetic operator at the head of a list.
 enum Op {
+  /// Addition.
   Add,
+  /// Subtraction.
   Sub,
+  /// Division.
   Div,
+  /// Multiplication.
   Mul,
 }
 
 impl Atom {
-  fn token(&self) -> Option<SyntaxToken> {
+  /// Return the atom's only token.
+  fn token(&self) -> Result<Option<SyntaxToken>, CursorError> {
     self.0.first_token()
   }
 
-  fn eval(&self) -> Option<i64> {
-    self.token()?.text().parse().ok()
+  /// Read the atom as a number.
+  fn eval(&self) -> Result<Option<i64>, CursorError> {
+    Ok(self.token()?.and_then(|token| token.text().parse().ok()))
   }
 
-  fn as_op(&self) -> Option<Op> {
-    let token = self.token()?;
-    let op = match token.text() {
-      "+" => Op::Add,
-      "-" => Op::Sub,
-      "*" => Op::Mul,
-      "/" => Op::Div,
-      _ => return None,
-    };
-    Some(op)
+  /// Read the atom as an operator.
+  fn as_op(&self) -> Result<Option<Op>, CursorError> {
+    Ok(self.token()?.and_then(|token| match token.text() {
+      "+" => Some(Op::Add),
+      "-" => Some(Op::Sub),
+      "*" => Some(Op::Mul),
+      "/" => Some(Op::Div),
+      _ => None,
+    }))
   }
 }
 
 impl List {
-  fn sexps(&self) -> impl Iterator<Item = Sexp> + '_ {
-    self
-      .0
-      .children_with_tokens()
-      .filter_map(SyntaxElement::into_node)
-      .filter_map(Sexp::cast)
-  }
-
-  fn eval(&self) -> Option<i64> {
-    let mut sexps = self.sexps();
-    let op = match sexps.next()? {
-      Sexp::Atom(atom) => atom.as_op()?,
-      Sexp::List(_) => return None,
+  /// Apply the operator to its two operands with checked arithmetic.
+  fn eval(&self) -> Result<Option<i64>, CursorError> {
+    let mut items = sexps(&self.0);
+    let Some(Sexp::Atom(head)) = items.next().transpose()? else {
+      return Ok(None);
     };
-    let arg1 = sexps.next()?.eval()?;
-    let arg2 = sexps.next()?.eval()?;
-    let result = match op {
-      Op::Add => arg1.checked_add(arg2)?,
-      Op::Sub => arg1.checked_sub(arg2)?,
-      Op::Mul => arg1.checked_mul(arg2)?,
-      Op::Div => arg1.checked_div(arg2)?,
-    };
-    Some(result)
+    let operator = head.as_op()?;
+    let operands = operand(&mut items)?.zip(operand(&mut items)?);
+    Ok(operator.zip(operands).and_then(|(op, (arg1, arg2))| match op {
+      Op::Add => arg1.checked_add(arg2),
+      Op::Sub => arg1.checked_sub(arg2),
+      Op::Mul => arg1.checked_mul(arg2),
+      Op::Div => arg1.checked_div(arg2),
+    }))
   }
 }
 
-impl Parse {
-  fn root(&self) -> Option<Root> {
-    Root::cast(self.syntax())
+/// Evaluate every top-level expression in source order.
+#[allow(
+  clippy::single_call_fn,
+  reason = "This function returns the result of each expression. A test compares the results."
+)]
+fn evaluate(text: &str) -> Result<Vec<Option<i64>>, ExampleError> {
+  let mut results = Vec::new();
+  if let Some(root) = parse(text)?.root()? {
+    for sexp in sexps(&root.0) {
+      results.push(sexp?.eval()?);
+    }
   }
+  Ok(results)
 }
 
-fn evaluate(text: &str) -> Result<Vec<Option<i64>>, BuildError> {
-  let parsed = parse(text)?;
-  Ok(match parsed.root() {
-    Some(root) => root.sexps().map(|sexp| sexp.eval()).collect(),
-    None => Vec::new(),
-  })
-}
-
+/// Expressions evaluated by the example binary.
 const EXAMPLE_SEXPS: &str = "
 92
 (+ 62 30)
@@ -360,26 +402,24 @@ fn main() -> Result<(), ExampleError> {
   let results = evaluate(EXAMPLE_SEXPS)?;
   let stderr = io::stderr();
   let mut output = stderr.lock();
-  writeln!(output, "{results:?}")?;
+  for result in results {
+    match result {
+      Some(number) => writeln!(output, "{number}")?,
+      None => writeln!(output, "no value")?,
+    }
+  }
   Ok(())
 }
 
 /// Split the input string into a flat list of tokens
-/// (such as LeftParen, Word, and Whitespace)
+/// (such as `LeftParen`, Word, and Whitespace)
+#[allow(
+  clippy::single_call_fn,
+  reason = "The tutorial presents lexing as its own function."
+)]
 fn lex(text: &str) -> Vec<(SyntaxKind, String)> {
   fn tok(kind: SyntaxKind) -> m_lexer::TokenKind {
     m_lexer::TokenKind(rowan::SyntaxKind::from(kind).0)
-  }
-
-  fn kind(token: m_lexer::TokenKind) -> SyntaxKind {
-    match token.0 {
-      0 => SyntaxKind::LeftParen,
-      1 => SyntaxKind::RightParen,
-      2 => SyntaxKind::Word,
-      3 => SyntaxKind::Whitespace,
-      4 => SyntaxKind::Error,
-      5.. => SyntaxKind::Error,
-    }
   }
 
   let lexer = m_lexer::LexerBuilder::new()
@@ -398,7 +438,7 @@ fn lex(text: &str) -> Vec<(SyntaxKind, String)> {
     .scan(text, |remaining, token| {
       let token_text = remaining.get(..token.len)?.to_owned();
       *remaining = remaining.get(token.len..)?;
-      Some((kind(token.kind), token_text))
+      Some((Lang::kind_from_raw(rowan::SyntaxKind(token.kind.0)), token_text))
     })
     .collect()
 }
@@ -408,9 +448,15 @@ mod tests {
   /// Native fixture and assertion failures for this module.
   #[derive(Debug, thiserror::Error)]
   enum TestError {
-    /// Native parser or evaluator fixture failure.
+    /// Native parser fixture failure.
     #[error(transparent)]
     Build(#[from] ResultFailure<rowan::BuildError>),
+    /// Native evaluator failure.
+    #[error(transparent)]
+    Evaluate(#[from] ResultFailure<super::ExampleError>),
+    /// A step through the parsed tree failed.
+    #[error(transparent)]
+    Step(#[from] rowan::CursorError),
     /// Native node assertion or fixture failure.
     #[error(transparent)]
     Node(#[from] OptionFailure<rowan::SyntaxNode<Lang>>),
@@ -452,7 +498,6 @@ mod tests {
 
   use super::Lang;
   use super::ParseError;
-  use super::SyntaxElement;
   use super::SyntaxKind;
   use super::evaluate;
   use super::parse;
@@ -465,22 +510,20 @@ mod tests {
       parsed.errors().to_owned(),
       "balanced input must not produce parse errors",
       |subject| subject.is_empty(),
-    )?;
-    let root = parsed.syntax();
-    ensure_eq(root.kind(), SyntaxKind::Root, "the parsed syntax must have a Root node")?;
-    ensure_eq(root.to_string(), text.to_owned(), "the parsed tree must remain lossless")?;
-    ensure_eq(format!("{:?}", root), "Root@0..15".to_owned(), "the root range must span the input")?;
-    ensure_eq(root.children().count(), 1, "the root must contain one top-level list")?;
+    )
+    .map(drop)?;
+    let root = parsed.syntax()?;
+    ensure_eq(root.kind(), SyntaxKind::Root, "the parsed syntax must have a Root node").map(drop)?;
+    ensure_eq(root.to_string(), text.to_owned(), "the parsed tree must remain lossless").map(drop)?;
+    ensure_eq(format!("{:?}", root), "Root@0..15".to_owned(), "the root range must span the input").map(drop)?;
+    ensure_eq(root.children().count(), 1, "the root must contain one top-level list").map(drop)?;
 
-    let list = ensure_some(root.children().next(), "the root must contain its list")?;
-    ensure_eq(list.kind(), SyntaxKind::List, "the top-level child must be a List")?;
+    let list = ensure_some(root.children().next().transpose()?, "the root must contain its list")?;
+    ensure_eq(list.kind(), SyntaxKind::List, "the top-level child must be a List").map(drop)?;
     let children = list
       .children_with_tokens()
-      .map(|child| {
-        let child: SyntaxElement = child;
-        format!("{:?}@{:?}", child.kind(), child.text_range())
-      })
-      .collect::<Vec<_>>()
+      .map(|step| step.map(|child| format!("{:?}@{:?}", child.kind(), child.text_range())))
+      .collect::<Result<Vec<_>, _>>()?
       .join("|");
     let expected = concat!(
       "LeftParen@0..1|", "Atom@1..2|", "Whitespace@2..3|", "List@3..11|", "Whitespace@11..12|", "Atom@12..14|", "RightParen@14..15",
@@ -501,35 +544,50 @@ mod tests {
       parsed.errors().to_owned(),
       [ParseError::UnmatchedRightParen, ParseError::MissingRightParen],
       "unbalanced parentheses must produce ordered typed errors",
-    )?;
-    let root = parsed.syntax();
-    ensure_eq(root.to_string(), ") (".to_owned(), "recovery must preserve every source byte")?;
+    )
+    .map(drop)?;
+    let root = parsed.syntax()?;
+    ensure_eq(root.to_string(), ") (".to_owned(), "recovery must preserve every source byte").map(drop)?;
 
     let mut recovered_nodes = root.children();
-    let unmatched = ensure_some(recovered_nodes.next(), "recovery must retain the unmatched right parenthesis")?;
+    let unmatched = ensure_some(
+      recovered_nodes.next().transpose()?,
+      "recovery must retain the unmatched right parenthesis",
+    )?;
     ensure_eq(
       unmatched.kind(),
       SyntaxKind::Error,
       "the unmatched right parenthesis must be under Error",
-    )?;
+    )
+    .map(drop)?;
     let unmatched_token = ensure_some(
-      unmatched.children_with_tokens().next().and_then(NodeOrToken::into_token),
+      unmatched
+        .children_with_tokens()
+        .next()
+        .transpose()?
+        .and_then(NodeOrToken::into_token),
       "the Error node must retain the right-parenthesis token",
     )?;
     ensure_eq(
       unmatched_token.kind(),
       SyntaxKind::RightParen,
       "the unmatched token must preserve RightParen kind",
-    )?;
+    )
+    .map(drop)?;
 
-    let unterminated = ensure_some(recovered_nodes.next(), "recovery must retain the unterminated list")?;
+    let unterminated = ensure_some(recovered_nodes.next().transpose()?, "recovery must retain the unterminated list")?;
     ensure_eq(
       unterminated.kind(),
       SyntaxKind::List,
       "the unterminated left parenthesis must be under List",
-    )?;
+    )
+    .map(drop)?;
     let unterminated_token = ensure_some(
-      unterminated.children_with_tokens().next().and_then(NodeOrToken::into_token),
+      unterminated
+        .children_with_tokens()
+        .next()
+        .transpose()?
+        .and_then(NodeOrToken::into_token),
       "the List node must retain the left-parenthesis token",
     )?;
     ensure_eq(
@@ -548,7 +606,8 @@ mod tests {
       results.to_owned(),
       [Some(92), Some(92), None, None, Some(92)],
       "evaluation must distinguish arithmetic values from division-by-zero and non-number failures",
-    )?;
+    )
+    .map(drop)?;
     let invalid = ensure_ok(
       evaluate("(+ 9223372036854775807 1)\n(% 1 2)\n(/ -9223372036854775808 -1)"),
       "overflow and invalid-operator syntax must still build",

@@ -1,7 +1,5 @@
 //! Consumer-owned extension registry for `just x <name>` commands.
 
-use template_stask::ExtensionCommandSet;
-
 /// Build this repository's intentionally empty extension registry.
 ///
 /// # Errors
@@ -12,6 +10,6 @@ use template_stask::ExtensionCommandSet;
   clippy::single_call_fn,
   reason = "this documented consumer-owned registry keeps local x extension composition separate from guarded runner execution"
 )]
-pub fn commands() -> template_stask::Result<ExtensionCommandSet> {
+pub fn commands() -> template_stask::RegistryResult<()> {
   template_stask::empty_registry("strict-rowan extensions")
 }

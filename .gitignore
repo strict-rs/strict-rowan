@@ -2,7 +2,6 @@
 # Cargo.lock
 target
 .vscode/settings.json
-.cargo/config.toml
 yarn-error.log
 
 # Python
@@ -47,3 +46,4 @@ Thumbs.db
 # Env overrides
 .envrc
 .direnv/
+!/Cargo.lock

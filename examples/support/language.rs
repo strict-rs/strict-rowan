@@ -1,30 +1,10 @@
 //! Shared example-language conversion declarations and tests.
 
-/// Resolve one raw kind through an ordered, zero-based declaration.
-pub(crate) fn kind_from_raw<Kind: Copy>(raw: rowan::SyntaxKind, declared: &[Kind], fallback: Kind) -> Kind {
-  match declared.get(usize::from(raw.0)) {
-    Some(kind) => *kind,
-    None => fallback,
-  }
-}
-
-/// Resolve one declared kind to its zero-based raw ordinal.
-///
-/// The declaration macro emits both the enum and `declared` from the same repetition, so a missing
-/// kind is impossible. The sentinel branch keeps the conversion total if a declaration ever exceeds
-/// the representable raw-kind space.
-pub(crate) fn kind_to_raw<Kind: Copy + Eq>(kind: Kind, declared: &[Kind]) -> rowan::SyntaxKind {
-  let raw = declared
-    .iter()
-    .position(|candidate| *candidate == kind)
-    .and_then(|index| u16::try_from(index).ok());
-  match raw {
-    Some(raw) => rowan::SyntaxKind(raw),
-    None => rowan::SyntaxKind(u16::MAX),
-  }
-}
-
 /// Define one example kind enum and language from a single ordered declaration.
+///
+/// A kind's raw value is its zero-based position in the declaration. The enum and the positions
+/// come from the same repetition, so a missing kind is impossible. The sentinel keeps the
+/// conversion total if a declaration ever exceeds the representable raw-kind space.
 macro_rules! define_language {
   ($language:ident, $kind:ident, $fallback:ident, [$($variant:ident),+ $(,)?]) => {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -32,20 +12,32 @@ macro_rules! define_language {
       $($variant),+
     }
 
+    impl std::fmt::Display for $kind {
+      fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match *self {
+          $(Self::$variant => stringify!($variant)),+
+        })
+      }
+    }
+
     impl From<$kind> for rowan::SyntaxKind {
       fn from(kind: $kind) -> Self {
-        $crate::language_support::kind_to_raw(kind, &[$($kind::$variant),+])
+        [$($kind::$variant),+]
+          .into_iter()
+          .position(|candidate| candidate == kind)
+          .and_then(|index| u16::try_from(index).ok())
+          .map_or(Self(u16::MAX), Self)
       }
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-    enum $language {}
+    struct $language;
 
     impl rowan::Language for $language {
       type Kind = $kind;
 
       fn kind_from_raw(raw: rowan::SyntaxKind) -> Self::Kind {
-        $crate::language_support::kind_from_raw(raw, &[$($kind::$variant),+], $kind::$fallback)
+        [$($kind::$variant),+].get(usize::from(raw.0)).copied().unwrap_or($kind::$fallback)
       }
 
       fn kind_to_raw(kind: Self::Kind) -> rowan::SyntaxKind {

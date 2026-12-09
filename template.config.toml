@@ -1,4 +1,4 @@
-schema-version = "0.3.2"
+schema-version = "0.4.1"
 
 [template]
 id = "rust-template"
@@ -7,8 +7,6 @@ id = "rust-template"
 kind = "git"
 url = "https://github.com/takumi-earth/rust-template.git"
 branch = "main"
-
-[ecosystems]
 
 [ecosystems.cargo.layout]
 kind = "flat"
@@ -19,29 +17,7 @@ defaults = []
 keys = []
 elements = []
 
-[guidance]
-
-[guidance.source]
-kind = "git"
-url = "https://github.com/earthlings-dev/agents-md-rs.git"
-branch = "main"
-fragments-root = "fragments"
-
-[managed-children]
-preserve-unknown = true
-
-[[managed-children.repositories]]
-id = "agent-plugin.rust-template-core"
-path = ".agents/plugins/rust-template-core"
-url = "https://github.com/earthlings-dev/agentic-plugin-rust-template.git"
-branch = "main"
-
-[[managed-children.repositories]]
-id = "agent-plugin.strict-adoption"
-path = ".agents/plugins/strict-adoption"
-url = "https://github.com/earthlings-dev/agentic-plugin-strict-adoption.git"
-branch = "main"
-
+# `just agent gates` and `just repo-overview` read gate advice only from this file.
 [gates]
 format = ["rustfmt.toml"]
 lint = ["Cargo.toml", "clippy.toml"]
@@ -99,23 +75,13 @@ when-any = ["glob:**/*.rs", "path:Cargo.lock", "glob:**/Cargo.toml"]
 command = "just fmt && just lint && just test-all"
 reason = "changed Rust code or workspace manifests"
 
-[[agent-plugins.plugins]]
-id = "rust-template-core"
-path = ".agents/plugins/rust-template-core"
-source = { kind = "git", url = "https://github.com/earthlings-dev/agentic-plugin-rust-template.git", branch = "main" }
-
-[[agent-plugins.plugins]]
-id = "strict-adoption"
-path = ".agents/plugins/strict-adoption"
-source = { kind = "git", url = "https://github.com/earthlings-dev/agentic-plugin-strict-adoption.git", branch = "main" }
-
-[deviations.justfile]
-
-[[deviations.justfile.recipes]]
-file = "justfile"
-name = "x"
-reason = "strict-rowan retains a repository-specific extension seam while standard workflows use the installed template binary"
+# strict-rowan retains a repository-specific extension seam while standard workflows use the installed template binary
+[[interaction.rules]]
+selector = { surface = "recipe", file = "justfile", name = "x" }
+behavior = "preserve-native"
 
 [repository]
 stage = "strict"
 dependency-resolution = "registry"
+
+[interaction]
