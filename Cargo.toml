@@ -1,5 +1,6 @@
 [package]
 name = "rowan"
+publish = ["strict"]
 version.workspace = true
 authors = { workspace = true }
 repository = { workspace = true }
@@ -9,7 +10,7 @@ keywords = ["cst", "lossless", "parser", "syntax-tree"]
 categories = ["data-structures", "parsing"]
 edition = { workspace = true }
 rust-version = { workspace = true }
-exclude = [".github/", "bors.toml", "rustfmt.toml"]
+exclude = [".github/", "bors.toml", "rustfmt.toml", "/.agents", "/.codex", "/.claude"]
 
 [dependencies]
 rustc-hash.workspace = true
@@ -35,13 +36,13 @@ serde = ["dep:serde", "text-size/serde"]
 workspace = true
 
 [workspace]
-members = [".", "stask"]
+members = ["."]
 resolver = "3"
 
 [workspace.package]
 authors      = ["Aleksey Kladov <aleksey.kladov@gmail.com>", "Takumi Shimada <hello@takumi.earth>"]
 edition = "2024"
-version = "0.17.0"
+version = "0.18.0"
 publish = false
 license      = "MIT OR Apache-2.0"
 license-file = "LICENSE-MIT or LICENSE-APACHE"
@@ -60,30 +61,15 @@ serde = { version = "1", default-features = false }
 serde_json = { version = "1", default-features = false }
 triomphe = { version = "0.1.17", default-features = false }
 
-template-core = { version = "0.6.0", path = "../template-rs/crates/template-core"}
-template-stask = { version = "0.6.0", path = "../template-rs/crates/template-stask"}
-strict-standard = { version = "0.2.0", path = "../strict-standard-rs/crates/strict-standard"}
-strict-test-support = { version = "0.2.0", default-features = false, path = "../strict-standard-rs/crates/strict-test-support"}
-proptest = { version = "2.1.0", features = ["std", "strict-test"], default-features = false, path = "../strict-proptest/proptest"}
-thiserror = { version = "2.1.0", path = "../strict-thiserror"}
+strict-standard = { version = "0.2.0", registry = "strict" }
+strict-test-support = { version = "0.2.0", default-features = false, registry = "strict" }
+proptest = { version = "2.1.0", features = ["std", "strict-test"], default-features = false, registry = "strict" }
+thiserror = { version = "2.1.0", registry = "strict" }
 
 [patch.crates-io]
-thiserror = {  version = "2.1.0", path = "../strict-thiserror"}
-thiserror-impl = {  version = "2.1.0", path = "../strict-thiserror/impl"}
-rowan = { path = "." }
-proc-macro2 = { version = "1.0.107", path = "../strict-proc-macro"}
-"bpaf" = {  version = "0.10.0", path = "../strict-bpaf" }
-"lock_api" = {  version = "0.5.0", path = "../parking_lot/lock_api" }
-"logos" = {  version = "0.17.0", path = "../strict-logos" }
-"logos-codegen" = {  version = "0.17.0", path = "../strict-logos/logos-codegen" }
-"logos-derive" = {  version = "0.17.0", path = "../strict-logos/logos-derive" }
-"parking_lot" = {  version = "0.13.0", path = "../parking_lot" }
-"parking_lot_core" = {  version = "0.10.0", path = "../parking_lot/core" }
-"proptest" = {  version = "2.1.0", path = "../strict-proptest/proptest" }
-"taplo" = {  version = "0.16.0", path = "../strict-taplo/crates/taplo" }
-
-[patch."https://github.com/strict-rs/strict-rowan.git"]
-rowan = { path = "." }
+proc-macro2 = { version = "=1.0.108", registry = "strict" }
+quote = { version = "=1.0.48", registry = "strict" }
+syn = { version = "=3.0.11", registry = "strict" }
 
 # pprof = { git = "https://github.com/strict-rs/strict-pprof-rs.git", branch = "upgrade", version = "0.16" }
 # proptest = { version = "2", git = "https://github.com/strict-rs/strict-proptest.git", branch = "strict" }
