@@ -5,1306 +5,1632 @@
 //!
 //! A cursor node (`SyntaxNode`) points to a `GreenNode` and a parent
 //! `SyntaxNode`. This allows cursor to provide iteration over both ancestors
-//! and descendants, as well as a cheep access to absolute offset of the node in
+//! and descendants, as well as cheap access to the absolute offset of the node in
 //! file.
-
-// Implementation notes:
-//
-// The implementation is utterly and horribly unsafe. This whole module is an
-// unsafety boundary. It is believed that the API here is, in principle, sound,
-// but the implementation might have bugs.
-//
-// The core type is `NodeData` -- a heap-allocated reference counted object,
-// which points to a green node or a green token, and to the parent `NodeData`.
-// Publicly-exposed `SyntaxNode` and `SyntaxToken` own a reference to
-// `NodeData`.
-//
-// `NodeData`s are transient, and are created and destroyed during tree
-// traversals. In general, only currently referenced nodes and their ancestors
-// are alive at any given moment.
-//
-// More specifically, `NodeData`'s ref count is equal to the number of
-// outstanding `SyntaxNode` and `SyntaxToken` plus the number of children with
-// non-zero ref counts. For example, if the user has only a single `SyntaxNode`
-// pointing somewhere in the middle of the tree, then all `NodeData` on the path
-// from that point towards the root have ref count equal to one.
-//
-// A root `NodeData` owns its green node and is responsible for freeing it.
-
-use std::{
-    cell::Cell,
-    fmt,
-    hash::{Hash, Hasher},
-    iter,
-    mem::ManuallyDrop,
-    ptr, slice,
-};
+use std::convert::Infallible;
+use std::fmt;
+use std::hash::Hash;
+use std::hash::Hasher;
+use std::iter;
+use std::ops::Range;
 
 use countme::Count;
+use triomphe::AllocError;
+use triomphe::Arc;
 
-use crate::{
-    green::{GreenChild, GreenElementRef, GreenNodeData, GreenTokenData, SyntaxKind},
-    Direction, GreenNode, GreenToken, NodeOrToken, SyntaxText, TextRange, TextSize, TokenAtOffset,
-    WalkEvent,
-};
+use crate::Direction;
+use crate::GreenError;
+use crate::GreenNode;
+use crate::GreenToken;
+use crate::NodeOrToken;
+use crate::SyntaxText;
+use crate::TextRange;
+use crate::TextSize;
+use crate::TokenAtOffset;
+use crate::WalkEvent;
+use crate::green::GreenElementRef;
+use crate::green::GreenNodeData;
+use crate::green::GreenTokenData;
+use crate::green::SyntaxKind;
+use crate::strict::TraversalError;
+use crate::utility_types::syntax_element_methods;
 
-enum Green {
-    Node { ptr: ptr::NonNull<GreenNodeData> },
-    Token { ptr: ptr::NonNull<GreenTokenData> },
-}
+mod editor;
+mod error;
+pub use self::editor::EditError;
+pub use self::editor::EditorElementId;
+pub use self::editor::EditorNodeId;
+pub use self::editor::EditorTokenId;
+pub use self::editor::SpliceOutcome;
+pub use self::editor::SyntaxEditor;
+pub use self::error::CursorError;
+pub use self::error::RangeError;
 
-struct _SyntaxElement;
-
-struct NodeData {
-    _c: Count<_SyntaxElement>,
-
-    rc: Cell<u32>,
-    parent: Option<ptr::NonNull<NodeData>>,
-    index: u32,
-    green: Green,
-    offset: TextSize,
-}
-
+/// A node or token at a particular position in an immutable tree.
 pub type SyntaxElement = NodeOrToken<SyntaxNode, SyntaxToken>;
 
+/// Allocation policy for a cursor reached through a validated green child.
+trait CursorStorage {
+  /// Failure visible to this caller.
+  type Error;
+  /// Share a fully initialized position.
+  fn allocate<T>(position: T) -> Result<Arc<T>, Self::Error>;
+}
+
+/// Ordinary upstream allocation semantics.
+struct Direct;
+
+impl CursorStorage for Direct {
+  type Error = Infallible;
+
+  fn allocate<T>(position: T) -> Result<Arc<T>, Self::Error> {
+    Ok(Arc::new(position))
+  }
+}
+
+/// Recoverable cursor allocation for checked navigation.
+struct Checked;
+
+impl CursorStorage for Checked {
+  type Error = CursorError;
+
+  fn allocate<T>(position: T) -> Result<Arc<T>, Self::Error> {
+    Arc::try_new(position).map_err(|AllocError| CursorError::AllocationFailed)
+  }
+}
+
+/// A direct operation cannot report an allocation error.
+pub(crate) fn direct<T>(result: Result<T, Infallible>) -> T {
+  match result {
+    Ok(output) => output,
+    Err(never) => match never {},
+  }
+}
+
+/// An immutable node with an absolute offset and a shared path to its root.
+#[derive(Clone)]
 pub struct SyntaxNode {
-    ptr: ptr::NonNull<NodeData>,
+  /// Green node and position on the path.
+  data: Arc<NodeData>,
 }
 
-impl Clone for SyntaxNode {
-    #[inline]
-    fn clone(&self) -> Self {
-        self.data().inc_rc();
-        SyntaxNode { ptr: self.ptr }
-    }
-}
-
-impl Drop for SyntaxNode {
-    #[inline]
-    fn drop(&mut self) {
-        if self.data().dec_rc() {
-            unsafe { free(self.ptr) }
-        }
-    }
-}
-
-#[derive(Debug)]
+/// A leaf or an attached trivia token.
+#[derive(Clone, Debug)]
 pub struct SyntaxToken {
-    ptr: ptr::NonNull<NodeData>,
+  /// Token position and owning element.
+  data: Arc<TokenData>,
 }
 
-impl Clone for SyntaxToken {
-    #[inline]
-    fn clone(&self) -> Self {
-        self.data().inc_rc();
-        SyntaxToken { ptr: self.ptr }
+/// Record an immutable cursor position with its specific parent and green types.
+/// Keeping distinct records lets node destruction detach its ancestors iteratively.
+macro_rules! cursor_record {
+  ($record:ident, $cursor:ty, $green:ty, $parent:ty) => {
+    /// Green allocation and the path to this occurrence.
+    #[derive(Debug)]
+    struct $record {
+      /// Shared immutable contents.
+      green:  $green,
+      /// Immediate owner, absent only at the tree root.
+      parent: $parent,
+      /// Child slot or position in the owning token's trivia.
+      index:  usize,
+      /// Absolute offset including leading trivia.
+      offset: TextSize,
+      /// Number of live cursors of this kind.
+      _count: Count<$cursor>,
     }
-}
 
-impl Drop for SyntaxToken {
-    #[inline]
-    fn drop(&mut self) {
-        if self.data().dec_rc() {
-            unsafe { free(self.ptr) }
+    impl $record {
+      /// Assemble the position before choosing a fallible or ordinary allocation.
+      #[allow(
+        clippy::single_call_fn,
+        reason = "The cursor record constructor initializes allocation accounting and position fields together for each cursor kind."
+      )]
+      fn new(green: $green, parent: $parent, index: usize, offset: TextSize) -> Self {
+        Self {
+          green,
+          parent,
+          index,
+          offset,
+          _count: Count::new(),
         }
+      }
     }
+  };
 }
 
-#[inline(never)]
-unsafe fn free(mut data: ptr::NonNull<NodeData>) {
-    loop {
-        debug_assert_eq!(data.as_ref().rc.get(), 0);
-        let node = Box::from_raw(data.as_ptr());
-        match node.parent {
-            Some(parent) => {
-                debug_assert!(parent.as_ref().rc.get() > 0);
-                if parent.as_ref().dec_rc() {
-                    data = parent;
-                } else {
-                    break;
-                }
-            }
-            None => {
-                if let Green::Node { ptr } = &node.green {
-                    let _ = GreenNode::from_raw(*ptr);
-                } else {
-                    unreachable!("a token cannot be a root");
-                }
-                break;
-            }
-        }
-    }
-}
+cursor_record!(NodeData, SyntaxNode, GreenNode, Option<SyntaxNode>);
+cursor_record!(TokenData, SyntaxToken, GreenToken, SyntaxElement);
 
 impl NodeData {
-    #[inline]
-    fn new(
-        parent: Option<ptr::NonNull<NodeData>>,
-        index: u32,
-        offset: TextSize,
-        green: Green,
-    ) -> ptr::NonNull<NodeData> {
-        let res = NodeData { _c: Count::new(), rc: Cell::new(1), parent, index, green, offset };
-        unsafe { ptr::NonNull::new_unchecked(Box::into_raw(Box::new(res))) }
-    }
+  /// A root has no parent and starts at byte zero.
+  fn root(green: GreenNode) -> Self {
+    Self::new(green, None, 0, TextSize::default())
+  }
+}
 
-    #[inline]
-    fn inc_rc(&self) {
-        let rc = match self.rc.get().checked_add(1) {
-            Some(it) => it,
-            None => std::process::abort(),
-        };
-        self.rc.set(rc)
+impl Drop for NodeData {
+  /// Release unique ancestors iteratively. Shared ancestors keep their own paths.
+  fn drop(&mut self) {
+    let mut parent = self.parent.take();
+    while let Some(mut node) = parent {
+      parent = Arc::get_mut(&mut node.data).and_then(|ancestor| ancestor.parent.take());
     }
+  }
+}
 
-    #[inline]
-    fn dec_rc(&self) -> bool {
-        let rc = self.rc.get() - 1;
-        self.rc.set(rc);
-        rc == 0
-    }
+impl TokenData {
+  /// The immediate owner when this is an attached trivia token.
+  fn parent_token(&self) -> Option<SyntaxToken> {
+    self.parent.as_token().cloned()
+  }
 
-    #[inline]
-    fn key(&self) -> (ptr::NonNull<()>, TextSize) {
-        let ptr = match &self.green {
-            Green::Node { ptr } => ptr.cast(),
-            Green::Token { ptr } => ptr.cast(),
-        };
-        (ptr, self.offset())
+  /// Find the enclosing syntax node, skipping token owners.
+  fn containing_node(&self) -> &SyntaxNode {
+    let mut parent = &self.parent;
+    loop {
+      match *parent {
+        NodeOrToken::Node(ref node) => return node,
+        NodeOrToken::Token(ref token) => parent = &token.data.parent,
+      }
     }
+  }
 
-    #[inline]
-    fn parent_node(&self) -> Option<SyntaxNode> {
-        let mut parent = self.parent()?;
-        while !matches!(parent.green, Green::Node { .. }) {
-            parent = parent.parent()?;
-        }
-        parent.inc_rc();
-        Some(SyntaxNode { ptr: ptr::NonNull::from(parent) })
-    }
+  /// Whether the token occurs in the leading half of its owner's trivia.
+  fn in_leading_trivia(&self) -> Option<bool> {
+    self
+      .parent
+      .as_token()
+      .map(|owner| self.index < owner.green().leading_trivia().len())
+  }
+}
 
-    #[inline]
-    fn parent_token(&self) -> Option<SyntaxToken> {
-        let parent = self.parent()?;
-        match parent.green {
-            Green::Token { .. } => {
-                parent.inc_rc();
-                Some(SyntaxToken { ptr: ptr::NonNull::from(parent) })
-            }
-            Green::Node { .. } => None,
-        }
-    }
+/// Find the adjacent position in a source-ordered sequence.
+pub(crate) const fn adjacent(index: usize, direction: Direction) -> Option<usize> {
+  match direction {
+    Direction::Next => index.checked_add(1),
+    Direction::Prev => index.checked_sub(1),
+  }
+}
 
-    #[inline]
-    fn parent(&self) -> Option<&NodeData> {
-        self.parent.map(|it| unsafe { &*it.as_ptr() })
-    }
+/// Walk all sibling elements in one direction, starting at the supplied position.
+fn sibling_elements(start: SyntaxElement, direction: Direction) -> impl Iterator<Item = SyntaxElement> {
+  iter::successors(Some(start), move |element| match direction {
+    Direction::Next => element.next_sibling_or_token(),
+    Direction::Prev => element.prev_sibling_or_token(),
+  })
+}
 
-    #[inline]
-    fn in_leading_trivia(&self) -> Option<bool> {
-        let parent = self.parent()?;
-        let Green::Token { ptr } = parent.green else { return None };
-        Some((self.index() as usize) < unsafe { ptr.as_ref() }.leading_trivia().len())
-    }
+/// A path replacement must retain the parser's kind at the selected slot.
+fn check_replacement(expected: SyntaxKind, actual: SyntaxKind) -> Result<(), GreenError> {
+  if expected == actual {
+    Ok(())
+  } else {
+    Err(GreenError::KindMismatch {
+      expected,
+      actual,
+    })
+  }
+}
 
-    #[inline]
-    fn green(&self) -> GreenElementRef<'_> {
-        match &self.green {
-            Green::Node { ptr } => GreenElementRef::Node(unsafe { &*ptr.as_ptr() }),
-            Green::Token { ptr } => GreenElementRef::Token(unsafe { ptr.as_ref() }),
-        }
+/// Find the nearest token outside a subtree, skipping empty siblings.
+fn adjacent_token<A: CursorStorage>(mut current: SyntaxElement, direction: Direction) -> Result<Option<SyntaxToken>, A::Error> {
+  loop {
+    let Some(parent) = current.parent() else { return Ok(None) };
+    let sibling = current
+      .index()
+      .and_then(|slot| adjacent(slot, direction))
+      .map(|slot| parent.element_at_with::<A>(slot))
+      .transpose()?
+      .flatten();
+    if let Some(next) = sibling {
+      let token = match next {
+        NodeOrToken::Node(ref branch) => branch.boundary_token::<A>(direction)?,
+        NodeOrToken::Token(leaf) => return Ok(Some(leaf)),
+      };
+      if token.is_some() {
+        return Ok(token);
+      }
+      current = next;
+    } else {
+      current = parent.into();
     }
-    #[inline]
-    fn green_siblings(&self) -> slice::Iter<'_, GreenChild> {
-        match &self.parent().map(|it| &it.green) {
-            Some(Green::Node { ptr }) => unsafe { &*ptr.as_ptr() }.children().raw,
-            Some(Green::Token { .. }) => [].iter(),
-            None => [].iter(),
-        }
-    }
-    #[inline]
-    fn index(&self) -> u32 {
-        self.index
-    }
-
-    #[inline]
-    fn offset(&self) -> TextSize {
-        self.offset
-    }
-
-    #[inline]
-    fn text_range(&self) -> TextRange {
-        let offset = self.offset();
-        let len = self.green().text_len();
-        TextRange::at(offset, len)
-    }
-
-    #[inline]
-    fn kind(&self) -> SyntaxKind {
-        self.green().kind()
-    }
-
-    fn next_sibling(&self) -> Option<SyntaxNode> {
-        let mut siblings = self.green_siblings().enumerate();
-        let index = self.index() as usize;
-
-        siblings.nth(index);
-        siblings.find_map(|(index, child)| {
-            child.as_ref().into_node().and_then(|green| {
-                let parent = self.parent_node()?;
-                let offset = parent.offset() + child.rel_offset();
-                Some(SyntaxNode::new_child(green, parent, index as u32, offset))
-            })
-        })
-    }
-    fn prev_sibling(&self) -> Option<SyntaxNode> {
-        let mut rev_siblings = self.green_siblings().enumerate().rev();
-        let index = rev_siblings.len().checked_sub(self.index() as usize + 1)?;
-
-        rev_siblings.nth(index);
-        rev_siblings.find_map(|(index, child)| {
-            child.as_ref().into_node().and_then(|green| {
-                let parent = self.parent_node()?;
-                let offset = parent.offset() + child.rel_offset();
-                Some(SyntaxNode::new_child(green, parent, index as u32, offset))
-            })
-        })
-    }
-
-    fn next_sibling_or_token(&self) -> Option<SyntaxElement> {
-        let mut siblings = self.green_siblings().enumerate();
-        let index = self.index() as usize + 1;
-
-        siblings.nth(index).and_then(|(index, child)| {
-            let parent = self.parent_node()?;
-            let offset = parent.offset() + child.rel_offset();
-            Some(SyntaxElement::new(child.as_ref(), parent, index as u32, offset))
-        })
-    }
-    fn prev_sibling_or_token(&self) -> Option<SyntaxElement> {
-        let mut siblings = self.green_siblings().enumerate();
-        let index = self.index().checked_sub(1)? as usize;
-
-        siblings.nth(index).and_then(|(index, child)| {
-            let parent = self.parent_node()?;
-            let offset = parent.offset() + child.rel_offset();
-            Some(SyntaxElement::new(child.as_ref(), parent, index as u32, offset))
-        })
-    }
-
-    fn next_non_trivia_token(&self) -> Option<SyntaxToken> {
-        if let Some(leading) = self.in_leading_trivia() {
-            let owner = self.parent_token()?;
-            return if leading { Some(owner) } else { owner.data().next_non_trivia_token() };
-        }
-        let mut parent = self.parent_node();
-        let mut element = self.next_sibling_or_token();
-        loop {
-            match element {
-                Some(current) => {
-                    if let Some(token) = current.first_non_trivia_token() {
-                        return Some(token);
-                    }
-                    element = current.next_sibling_or_token();
-                }
-                None => {
-                    let node = parent?;
-                    element = node.next_sibling_or_token();
-                    parent = node.parent();
-                }
-            }
-        }
-    }
-
-    fn prev_non_trivia_token(&self) -> Option<SyntaxToken> {
-        if let Some(leading) = self.in_leading_trivia() {
-            let owner = self.parent_token()?;
-            return if leading { owner.data().prev_non_trivia_token() } else { Some(owner) };
-        }
-        let mut parent = self.parent_node();
-        let mut element = self.prev_sibling_or_token();
-        loop {
-            match element {
-                Some(current) => {
-                    if let Some(token) = current.last_non_trivia_token() {
-                        return Some(token);
-                    }
-                    element = current.prev_sibling_or_token();
-                }
-                None => {
-                    let node = parent?;
-                    element = node.prev_sibling_or_token();
-                    parent = node.parent();
-                }
-            }
-        }
-    }
+  }
 }
 
 impl SyntaxNode {
-    pub fn new_root(green: GreenNode) -> SyntaxNode {
-        let green = GreenNode::into_raw(green);
-        let green = Green::Node { ptr: green };
-        SyntaxNode { ptr: NodeData::new(None, 0, 0.into(), green) }
+  /// Attach a root cursor at the start of the green tree.
+  #[must_use]
+  pub fn new_root(green: GreenNode) -> Self {
+    Self {
+      data: Arc::new(NodeData::root(green)),
     }
+  }
 
-    fn new_child(
-        green: &GreenNodeData,
-        parent: SyntaxNode,
-        index: u32,
-        offset: TextSize,
-    ) -> SyntaxNode {
-        let parent = ManuallyDrop::new(parent);
-        let green = Green::Node { ptr: green.into() };
-        SyntaxNode { ptr: NodeData::new(Some(parent.ptr), index, offset, green) }
-    }
+  /// Allocate a root after a checked edit or parse.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`CursorError::AllocationFailed`] if allocating the cursor fails.
+  pub fn try_new_root(green: GreenNode) -> Result<Self, CursorError> {
+    let root = Checked::allocate(NodeData::root(green))?;
+    Ok(Self {
+      data: root
+    })
+  }
 
-    pub fn clone_subtree(&self) -> SyntaxNode {
-        SyntaxNode::new_root(self.green().to_owned())
-    }
+  /// Place a borrowed subtree at one slot of its enclosing node.
+  fn new_child<A: CursorStorage>(green: &GreenNodeData, parent: Self, index: usize, offset: TextSize) -> Result<Self, A::Error> {
+    Ok(Self {
+      data: A::allocate(NodeData::new(green.to_owned(), Some(parent), index, offset))?,
+    })
+  }
 
-    #[inline]
-    fn data(&self) -> &NodeData {
-        unsafe { self.ptr.as_ref() }
-    }
+  /// Create an independent root sharing the selected green subtree.
+  #[must_use]
+  pub fn clone_subtree(&self) -> Self {
+    Self::new_root(self.green().to_owned())
+  }
 
-    pub fn replace_with(&self, replacement: GreenNode) -> GreenNode {
-        assert_eq!(self.kind(), replacement.kind());
-        match &self.parent() {
-            None => replacement,
-            Some(parent) => {
-                let new_parent = parent
-                    .green_ref()
-                    .replace_child(self.data().index() as usize, replacement.into());
-                parent.replace_with(new_parent)
-            }
-        }
-    }
+  /// A cursor identifies one green allocation and absolute byte offset.
+  fn key(&self) -> (*const (), TextSize) {
+    (self.green().identity(), self.offset())
+  }
 
-    #[inline]
-    pub fn kind(&self) -> SyntaxKind {
-        self.data().kind()
-    }
+  /// Rebuild just the ancestor path from the replacement to the root.
+  ///
+  /// # Panics
+  ///
+  /// Panics on a kind mismatch or an unrepresentable tree width.
+  #[must_use]
+  #[allow(
+    clippy::panic,
+    reason = "Upstream node replacement requires a complete tree even though the replacement can have the wrong kind."
+  )]
+  pub fn replace_with(&self, replacement: GreenNode) -> GreenNode {
+    self.try_replace_with(replacement).unwrap_or_else(|error| panic!("{error}"))
+  }
 
-    #[inline]
-    fn offset(&self) -> TextSize {
-        self.data().offset()
+  /// Rebuild only the ancestor path, preserving the original tree on failure.
+  ///
+  /// # Errors
+  ///
+  /// Rejects kind changes and reports any failed ancestor reconstruction.
+  pub fn try_replace_with(&self, replacement: GreenNode) -> Result<GreenNode, GreenError> {
+    check_replacement(self.kind(), replacement.kind())?;
+    let mut rebuilt = replacement;
+    let mut current = self;
+    while let Some(parent) = current.data.parent.as_ref() {
+      let slot = current.index();
+      rebuilt = parent.green().try_replace_child(slot, rebuilt.into())?;
+      current = parent;
     }
+    Ok(rebuilt)
+  }
 
-    #[inline]
-    pub fn text_range(&self) -> TextRange {
-        self.data().text_range()
-    }
+  /// Raw kind of this node.
+  #[inline]
+  #[must_use]
+  pub fn kind(&self) -> SyntaxKind {
+    self.green().kind()
+  }
 
-    pub fn text_range_without_outer_trivia(&self) -> TextRange {
-        match (self.first_non_trivia_token(), self.last_non_trivia_token()) {
-            (Some(first), Some(last)) => {
-                TextRange::new(first.text_range().start(), last.text_range().end())
-            }
-            _ => TextRange::empty(self.offset()),
-        }
-    }
+  /// First byte of this subtree in the containing tree.
+  #[inline]
+  fn offset(&self) -> TextSize {
+    self.data.offset
+  }
 
-    #[inline]
-    pub fn index(&self) -> usize {
-        self.data().index() as usize
-    }
+  /// Absolute range including trivia.
+  #[inline]
+  #[must_use]
+  pub fn text_range(&self) -> TextRange {
+    TextRange::at(self.offset(), self.green().text_len())
+  }
 
-    #[inline]
-    pub fn text(&self) -> SyntaxText {
-        SyntaxText::new(self.clone())
+  /// Absolute range between the outer nontrivia tokens.
+  #[must_use]
+  pub fn text_range_without_outer_trivia(&self) -> TextRange {
+    match (self.first_non_trivia_token(), self.last_non_trivia_token()) {
+      (Some(first), Some(last)) => TextRange::new(first.text_range().start(), last.text_range().end()),
+      _ => TextRange::empty(self.offset()),
     }
+  }
 
-    pub fn text_without_outer_trivia(&self) -> SyntaxText {
-        self.text().slice(self.text_range_without_outer_trivia() - self.text_range().start())
-    }
+  /// Child position, or zero for the root.
+  #[inline]
+  #[must_use]
+  pub fn index(&self) -> usize {
+    self.data.index
+  }
 
-    #[inline]
-    pub fn green(&self) -> &GreenNodeData {
-        self.green_ref()
-    }
-    #[inline]
-    fn green_ref(&self) -> &GreenNodeData {
-        self.data().green().into_node().unwrap()
-    }
+  /// View the full text of this subtree.
+  #[inline]
+  #[must_use]
+  pub fn text(&self) -> SyntaxText {
+    SyntaxText::new(self.clone(), self.text_range())
+  }
 
-    #[inline]
-    pub fn parent(&self) -> Option<SyntaxNode> {
-        self.data().parent_node()
-    }
+  /// View the text between the outer nontrivia tokens.
+  #[must_use]
+  pub fn text_without_outer_trivia(&self) -> SyntaxText {
+    SyntaxText::new(self.clone(), self.text_range_without_outer_trivia())
+  }
 
-    #[inline]
-    pub fn ancestors(&self) -> impl Iterator<Item = SyntaxNode> {
-        iter::successors(Some(self.clone()), SyntaxNode::parent)
-    }
+  /// Borrow the node in the immutable tree.
+  #[inline]
+  #[must_use]
+  pub fn green(&self) -> &GreenNodeData {
+    &self.data.green
+  }
 
-    #[inline]
-    pub fn tree_top(&self) -> SyntaxNode {
-        self.ancestors().last().unwrap()
-    }
+  /// Immediate parent, if present.
+  #[inline]
+  #[must_use]
+  pub fn parent(&self) -> Option<Self> {
+    self.data.parent.clone()
+  }
 
-    #[inline]
-    pub fn children(&self) -> SyntaxNodeChildren {
-        SyntaxNodeChildren::new(self.clone())
-    }
+  /// Visit this node and then its ancestors.
+  #[inline]
+  pub fn ancestors(&self) -> impl Iterator<Item = Self> + use<> {
+    iter::successors(Some(self.clone()), Self::parent)
+  }
 
-    #[inline]
-    pub fn children_with_tokens(&self) -> SyntaxElementChildren {
-        SyntaxElementChildren::new(self.clone())
+  /// Follow the parent links to the root.
+  #[inline]
+  #[must_use]
+  pub fn tree_top(&self) -> Self {
+    let mut current = self;
+    while let Some(parent) = current.data.parent.as_ref() {
+      current = parent;
     }
+    current.clone()
+  }
 
-    pub fn first_child(&self) -> Option<SyntaxNode> {
-        self.green_ref().children().raw.enumerate().find_map(|(index, child)| {
-            child.as_ref().into_node().map(|green| {
-                SyntaxNode::new_child(
-                    green,
-                    self.clone(),
-                    index as u32,
-                    self.offset() + child.rel_offset(),
-                )
-            })
-        })
+  /// Iterate over direct child nodes.
+  #[inline]
+  #[must_use]
+  pub fn children(&self) -> SyntaxNodeChildren {
+    SyntaxNodeChildren {
+      slots: ChildSlots::new(self.clone()),
     }
-    pub fn last_child(&self) -> Option<SyntaxNode> {
-        self.green_ref().children().raw.enumerate().rev().find_map(|(index, child)| {
-            child.as_ref().into_node().map(|green| {
-                SyntaxNode::new_child(
-                    green,
-                    self.clone(),
-                    index as u32,
-                    self.offset() + child.rel_offset(),
-                )
-            })
-        })
-    }
+  }
 
-    pub fn first_child_or_token(&self) -> Option<SyntaxElement> {
-        self.green_ref().children().raw.next().map(|child| {
-            SyntaxElement::new(child.as_ref(), self.clone(), 0, self.offset() + child.rel_offset())
-        })
+  /// Iterate over all direct children in source order.
+  #[inline]
+  #[must_use]
+  pub fn children_with_tokens(&self) -> SyntaxElementChildren {
+    SyntaxElementChildren {
+      slots: ChildSlots::new(self.clone()),
     }
-    pub fn last_child_or_token(&self) -> Option<SyntaxElement> {
-        self.green_ref().children().raw.enumerate().next_back().map(|(index, child)| {
-            SyntaxElement::new(
-                child.as_ref(),
-                self.clone(),
-                index as u32,
-                self.offset() + child.rel_offset(),
-            )
-        })
-    }
+  }
 
-    pub fn next_sibling(&self) -> Option<SyntaxNode> {
-        self.data().next_sibling()
-    }
-    pub fn prev_sibling(&self) -> Option<SyntaxNode> {
-        self.data().prev_sibling()
-    }
+  /// Look up the direct child in a slot, including token positions.
+  fn element_at(&self, index: usize) -> Option<SyntaxElement> {
+    direct(self.element_at_with::<Direct>(index))
+  }
 
-    pub fn next_sibling_or_token(&self) -> Option<SyntaxElement> {
-        self.data().next_sibling_or_token()
-    }
-    pub fn prev_sibling_or_token(&self) -> Option<SyntaxElement> {
-        self.data().prev_sibling_or_token()
-    }
+  /// Materialize exactly one child. A recorded offset lies within the validated parent width.
+  fn element_at_with<A: CursorStorage>(&self, index: usize) -> Result<Option<SyntaxElement>, A::Error> {
+    self
+      .green()
+      .child_at(index)
+      .map(|(relative, child)| SyntaxElement::new::<A>(child, self.clone(), index, TextRange::at(self.offset(), relative).end()))
+      .transpose()
+  }
 
-    pub fn first_token(&self) -> Option<SyntaxToken> {
-        self.first_non_trivia_token().map(SyntaxToken::first_token_including_trivia)
+  /// Fetch a direct child without confusing allocation failure with an absent slot.
+  pub(crate) fn try_element_at(&self, index: usize) -> Result<Option<SyntaxElement>, CursorError> {
+    self.element_at_with::<Checked>(index)
+  }
+
+  /// Select a node, skipping leaf slots in either direction.
+  fn child_from(&self, index: usize, direction: Direction) -> Option<Self> {
+    direct(self.child_from_with::<Direct>(index, direction))
+  }
+
+  /// Skip leaf records before allocating the selected node.
+  fn child_from_with<A: CursorStorage>(&self, index: usize, direction: Direction) -> Result<Option<Self>, A::Error> {
+    let mut remaining = Some(index);
+    while let Some(slot) = remaining {
+      let Some((relative, child)) = self.green().child_at(slot) else {
+        break;
+      };
+      if let Some(green) = child.into_node() {
+        let offset = TextRange::at(self.offset(), relative).end();
+        return Self::new_child::<A>(green, self.clone(), slot, offset).map(Some);
+      }
+      remaining = adjacent(slot, direction);
     }
+    Ok(None)
+  }
 
-    pub fn last_token(&self) -> Option<SyntaxToken> {
-        self.last_non_trivia_token().map(SyntaxToken::last_token_including_trivia)
+  /// Checked sibling and child navigation share the same node selection.
+  pub(crate) fn try_child_from(&self, index: usize, direction: Direction) -> Result<Option<Self>, CursorError> {
+    self.child_from_with::<Checked>(index, direction)
+  }
+
+  /// First direct node, skipping tokens.
+  #[must_use]
+  #[allow(
+    clippy::single_call_fn,
+    reason = "Preorder descent and the child iterator both start with the first direct node."
+  )]
+  pub fn first_child(&self) -> Option<Self> {
+    self.child_from(0, Direction::Next)
+  }
+  /// Last direct node, skipping tokens.
+  #[must_use]
+  pub fn last_child(&self) -> Option<Self> {
+    self.child_from(self.green().children().len().checked_sub(1)?, Direction::Prev)
+  }
+
+  /// First direct child of either kind.
+  #[must_use]
+  #[allow(
+    clippy::single_call_fn,
+    reason = "Raw cursor consumers and mixed preorder both need the first slot regardless of kind."
+  )]
+  pub fn first_child_or_token(&self) -> Option<SyntaxElement> {
+    self.element_at(0)
+  }
+  /// Last direct child of either kind.
+  #[must_use]
+  pub fn last_child_or_token(&self) -> Option<SyntaxElement> {
+    self.element_at(self.green().children().len().checked_sub(1)?)
+  }
+
+  /// Next sibling node, skipping tokens.
+  #[must_use]
+  #[allow(
+    clippy::single_call_fn,
+    reason = "Raw preorder advances to the next node while skipping intervening token slots."
+  )]
+  pub fn next_sibling(&self) -> Option<Self> {
+    self
+      .data
+      .parent
+      .as_ref()?
+      .child_from(self.index().checked_add(1)?, Direction::Next)
+  }
+  /// Previous sibling node, skipping tokens.
+  #[must_use]
+  pub fn prev_sibling(&self) -> Option<Self> {
+    self
+      .data
+      .parent
+      .as_ref()?
+      .child_from(self.index().checked_sub(1)?, Direction::Prev)
+  }
+
+  /// Next adjacent node or token.
+  #[must_use]
+  pub fn next_sibling_or_token(&self) -> Option<SyntaxElement> {
+    self.data.parent.as_ref()?.element_at(self.index().checked_add(1)?)
+  }
+  /// Previous adjacent node or token.
+  #[must_use]
+  pub fn prev_sibling_or_token(&self) -> Option<SyntaxElement> {
+    self.data.parent.as_ref()?.element_at(self.index().checked_sub(1)?)
+  }
+
+  /// First token including any leading trivia.
+  pub fn first_token(&self) -> Option<SyntaxToken> {
+    self.first_non_trivia_token().map(SyntaxToken::first_token_including_trivia)
+  }
+
+  /// Last token including any trailing trivia.
+  pub fn last_token(&self) -> Option<SyntaxToken> {
+    self.last_non_trivia_token().map(SyntaxToken::last_token_including_trivia)
+  }
+
+  /// First token in this subtree, excluding attached trivia.
+  #[must_use]
+  pub fn first_non_trivia_token(&self) -> Option<SyntaxToken> {
+    direct(self.boundary_token::<Direct>(Direction::Next))
+  }
+
+  /// Last token in this subtree, excluding attached trivia.
+  #[must_use]
+  pub fn last_non_trivia_token(&self) -> Option<SyntaxToken> {
+    direct(self.boundary_token::<Direct>(Direction::Prev))
+  }
+
+  /// Descend toward the requested boundary and step around empty subtrees.
+  fn boundary_token<A: CursorStorage>(&self, direction: Direction) -> Result<Option<SyntaxToken>, A::Error> {
+    let mut current = self.clone();
+    loop {
+      let index = match direction {
+        Direction::Next => Some(0),
+        Direction::Prev => current.green().children().len().checked_sub(1),
+      };
+      let mut candidate = index.map(|slot| current.element_at_with::<A>(slot)).transpose()?.flatten();
+      while candidate.is_none()
+        && !Arc::ptr_eq(&current.data, &self.data)
+        && let Some(parent) = current.parent()
+      {
+        candidate = adjacent(current.index(), direction)
+          .map(|slot| parent.element_at_with::<A>(slot))
+          .transpose()?
+          .flatten();
+        current = parent;
+      }
+      match candidate {
+        Some(NodeOrToken::Node(node)) => current = node,
+        Some(NodeOrToken::Token(token)) => return Ok(Some(token)),
+        None => return Ok(None),
+      }
     }
+  }
 
-    pub fn first_non_trivia_token(&self) -> Option<SyntaxToken> {
-        self.children_with_tokens().find_map(|child| child.first_non_trivia_token())
+  /// First nontrivia token beyond this subtree.
+  #[must_use]
+  pub fn next_non_trivia_token(&self) -> Option<SyntaxToken> {
+    direct(adjacent_token::<Direct>(self.clone().into(), Direction::Next))
+  }
+  /// Last nontrivia token before this subtree.
+  #[must_use]
+  pub fn prev_non_trivia_token(&self) -> Option<SyntaxToken> {
+    direct(adjacent_token::<Direct>(self.clone().into(), Direction::Prev))
+  }
+
+  /// Trivia immediately before the subtree.
+  pub fn trivia_before(&self) -> impl DoubleEndedIterator<Item = SyntaxToken> + use<> {
+    self.first_non_trivia_token().map(|it| it.trivia_before()).into_iter().flatten()
+  }
+
+  /// Trivia immediately after the subtree.
+  pub fn trivia_after(&self) -> impl DoubleEndedIterator<Item = SyntaxToken> + use<> {
+    self.last_non_trivia_token().map(|it| it.trivia_after()).into_iter().flatten()
+  }
+
+  #[inline]
+  /// Walk sibling nodes starting with this node.
+  pub fn siblings(&self, direction: Direction) -> impl Iterator<Item = Self> + use<> {
+    iter::successors(Some(self.clone()), move |node| match direction {
+      Direction::Next => node.next_sibling(),
+      Direction::Prev => node.prev_sibling(),
+    })
+  }
+
+  #[inline]
+  /// Walk adjacent siblings starting with this node.
+  pub fn siblings_with_tokens(&self, direction: Direction) -> impl Iterator<Item = SyntaxElement> + use<> {
+    sibling_elements(self.clone().into(), direction)
+  }
+
+  #[inline]
+  /// Visit the nodes in this subtree in preorder.
+  pub fn descendants(&self) -> impl Iterator<Item = Self> + use<> {
+    self.preorder().filter_map(WalkEvent::into_enter)
+  }
+
+  #[inline]
+  /// Visit all elements of this subtree in preorder.
+  pub fn descendants_with_tokens(&self) -> impl Iterator<Item = SyntaxElement> + use<> {
+    self.preorder_with_tokens().filter_map(WalkEvent::into_enter)
+  }
+
+  #[inline]
+  /// Enter and leave every node of this subtree.
+  #[must_use]
+  pub fn preorder(&self) -> Preorder {
+    Preorder {
+      walk: Walk::new(self.clone()),
     }
+  }
 
-    pub fn last_non_trivia_token(&self) -> Option<SyntaxToken> {
-        let mut child = self.last_child_or_token();
-        while let Some(element) = child {
-            if let Some(token) = element.last_non_trivia_token() {
-                return Some(token);
-            }
-            child = element.prev_sibling_or_token();
-        }
-        None
+  #[inline]
+  /// Enter and leave each node and token of this subtree.
+  #[must_use]
+  pub fn preorder_with_tokens(&self) -> PreorderWithTokens {
+    PreorderWithTokens {
+      walk: Walk::new(self.clone().into()),
     }
+  }
 
-    pub fn next_non_trivia_token(&self) -> Option<SyntaxToken> {
-        self.data().next_non_trivia_token()
+  /// Find the tokens touching an absolute offset.
+  ///
+  /// # Panics
+  ///
+  /// Panics if the offset lies outside the node's inclusive bounds.
+  #[must_use]
+  #[allow(
+    clippy::panic,
+    reason = "Upstream rejects offsets outside this node and reserves an empty token result for valid empty locations."
+  )]
+  pub fn token_at_offset(&self, offset: TextSize) -> TokenAtOffset<SyntaxToken> {
+    self.try_token_at_offset(offset).unwrap_or_else(|error| panic!("{error}"))
+  }
+
+  /// Find the nonempty tokens touching a validated source offset.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`RangeError::OffsetOutOfBounds`] outside the inclusive node interval.
+  pub fn try_token_at_offset(&self, offset: TextSize) -> Result<TokenAtOffset<SyntaxToken>, RangeError> {
+    let range = self.text_range();
+    if !range.contains_inclusive(offset) {
+      return Err(RangeError::OffsetOutOfBounds {
+        offset,
+        valid: range,
+      });
     }
-    pub fn prev_non_trivia_token(&self) -> Option<SyntaxToken> {
-        self.data().prev_non_trivia_token()
+    let left = offset
+      .checked_sub(1.into())
+      .map(|byte| self.token_covering_byte(byte))
+      .transpose()?
+      .flatten();
+    if left.as_ref().is_some_and(|token| token.text_range().contains(offset)) {
+      return Ok(left.map_or(TokenAtOffset::None, TokenAtOffset::Single));
     }
+    Ok(match (left, self.token_covering_byte(offset)?) {
+      (Some(before), Some(after)) => TokenAtOffset::Between(before, after),
+      (Some(only), None) | (None, Some(only)) => TokenAtOffset::Single(only),
+      (None, None) => TokenAtOffset::None,
+    })
+  }
 
-    pub fn trivia_before(&self) -> impl DoubleEndedIterator<Item = SyntaxToken> {
-        self.first_non_trivia_token().map(|it| it.trivia_before()).into_iter().flatten()
+  /// Follow the unique positive-width path without visiting unrelated siblings.
+  fn token_covering_byte(&self, byte: TextSize) -> Result<Option<SyntaxToken>, CursorError> {
+    if !self.text_range().contains(byte) {
+      return Ok(None);
     }
-
-    pub fn trivia_after(&self) -> impl DoubleEndedIterator<Item = SyntaxToken> {
-        self.last_non_trivia_token().map(|it| it.trivia_after()).into_iter().flatten()
+    let range = TextRange::at(byte, 1.into());
+    let mut current = self.clone();
+    loop {
+      match current.try_child_or_token_at_range(range)? {
+        Some(NodeOrToken::Node(next)) => current = next,
+        Some(NodeOrToken::Token(token)) => return Ok(Some(token)),
+        None => return Ok(None),
+      }
     }
+  }
 
-    #[inline]
-    pub fn siblings(&self, direction: Direction) -> impl Iterator<Item = SyntaxNode> {
-        iter::successors(Some(self.clone()), move |node| match direction {
-            Direction::Next => node.next_sibling(),
-            Direction::Prev => node.prev_sibling(),
-        })
+  /// Deepest element containing the absolute range.
+  ///
+  /// # Panics
+  ///
+  /// Panics if the requested range extends beyond this node.
+  #[must_use]
+  #[allow(
+    clippy::panic,
+    reason = "Upstream requires an enclosing element and rejects ranges outside this subtree."
+  )]
+  pub fn covering_element(&self, range: TextRange) -> SyntaxElement {
+    self.try_covering_element(range).unwrap_or_else(|error| panic!("{error}"))
+  }
+
+  /// Find the deepest enclosing element inside the requested subtree.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`RangeError::RangeOutOfBounds`] if any byte is outside this node.
+  pub fn try_covering_element(&self, range: TextRange) -> Result<SyntaxElement, RangeError> {
+    let valid = self.text_range();
+    if !valid.contains_range(range) {
+      return Err(RangeError::RangeOutOfBounds {
+        requested: range,
+        valid,
+      });
     }
-
-    #[inline]
-    pub fn siblings_with_tokens(
-        &self,
-        direction: Direction,
-    ) -> impl Iterator<Item = SyntaxElement> {
-        let me: SyntaxElement = self.clone().into();
-        iter::successors(Some(me), move |el| match direction {
-            Direction::Next => el.next_sibling_or_token(),
-            Direction::Prev => el.prev_sibling_or_token(),
-        })
+    let mut current = self.clone();
+    while let Some(child) = current.try_child_or_token_at_range(range)? {
+      match child {
+        NodeOrToken::Node(node) => current = node,
+        NodeOrToken::Token(_) => return Ok(child),
+      }
     }
+    Ok(current.into())
+  }
 
-    #[inline]
-    pub fn descendants(&self) -> impl Iterator<Item = SyntaxNode> {
-        self.preorder().filter_map(|event| match event {
-            WalkEvent::Enter(node) => Some(node),
-            WalkEvent::Leave(_) => None,
-        })
+  /// Direct child or attached trivia covering the absolute range.
+  #[must_use]
+  pub fn child_or_token_at_range(&self, range: TextRange) -> Option<SyntaxElement> {
+    direct(self.child_at_range_with::<Direct>(range))
+  }
+
+  /// Look up a direct child or attached trivia by absolute range.
+  ///
+  /// # Errors
+  ///
+  /// Reports a failed cursor allocation. A missing child produces `Ok(None)`.
+  pub fn try_child_or_token_at_range(&self, range: TextRange) -> Result<Option<SyntaxElement>, CursorError> {
+    self.child_at_range_with::<Checked>(range)
+  }
+
+  /// Resolve boundary ties before allocating an attached trivia cursor.
+  fn child_at_range_with<A: CursorStorage>(&self, range: TextRange) -> Result<Option<SyntaxElement>, A::Error> {
+    let Some((index, relative, green)) = range
+      .checked_sub(self.offset())
+      .and_then(|span| self.green().child_at_range(span))
+    else {
+      return Ok(None);
+    };
+    let offset = TextRange::at(self.offset(), relative).end();
+    let child = SyntaxElement::new::<A>(green, self.clone(), index, offset)?;
+    match child {
+      NodeOrToken::Token(token) => token.covering::<A>(range).map(|found| found.map(SyntaxElement::from)),
+      NodeOrToken::Node(_) => Ok(Some(child)),
     }
-
-    #[inline]
-    pub fn descendants_with_tokens(&self) -> impl Iterator<Item = SyntaxElement> {
-        self.preorder_with_tokens().filter_map(|event| match event {
-            WalkEvent::Enter(it) => Some(it),
-            WalkEvent::Leave(_) => None,
-        })
-    }
-
-    #[inline]
-    pub fn preorder(&self) -> Preorder {
-        Preorder::new(self.clone())
-    }
-
-    #[inline]
-    pub fn preorder_with_tokens(&self) -> PreorderWithTokens {
-        PreorderWithTokens::new(self.clone())
-    }
-
-    pub fn token_at_offset(&self, offset: TextSize) -> TokenAtOffset<SyntaxToken> {
-        // TODO: this could be faster if we first drill-down to node, and only
-        // then switch to token search. We should also replace explicit
-        // recursion with a loop.
-        let range = self.text_range();
-        assert!(
-            range.start() <= offset && offset <= range.end(),
-            "Bad offset: range {:?} offset {:?}",
-            range,
-            offset
-        );
-        if range.is_empty() {
-            return TokenAtOffset::None;
-        }
-
-        let mut children = self.children_with_tokens().filter(|child| {
-            let child_range = child.text_range_including_trivia();
-            !child_range.is_empty()
-                && (child_range.start() <= offset && offset <= child_range.end())
-        });
-
-        let left = children.next().unwrap();
-        let right = children.next();
-        assert!(children.next().is_none());
-
-        if let Some(right) = right {
-            match (left.token_at_offset(offset), right.token_at_offset(offset)) {
-                (TokenAtOffset::Single(left), TokenAtOffset::Single(right)) => {
-                    TokenAtOffset::Between(left, right)
-                }
-                _ => unreachable!(),
-            }
-        } else {
-            left.token_at_offset(offset)
-        }
-    }
-
-    pub fn covering_element(&self, range: TextRange) -> SyntaxElement {
-        let mut res: SyntaxElement = self.clone().into();
-        loop {
-            assert!(
-                res.text_range().contains_range(range),
-                "Bad range: node range {:?}, range {:?}",
-                res.text_range(),
-                range,
-            );
-            res = match &res {
-                NodeOrToken::Token(_) => return res,
-                NodeOrToken::Node(node) => match node.child_or_token_at_range(range) {
-                    Some(it) => it,
-                    None => return res,
-                },
-            };
-        }
-    }
-
-    pub fn child_or_token_at_range(&self, range: TextRange) -> Option<SyntaxElement> {
-        let rel_range = range - self.offset();
-        let (index, rel_offset, green) = self.green_ref().child_at_range(rel_range)?;
-        let child =
-            SyntaxElement::new(green, self.clone(), index as u32, self.offset() + rel_offset);
-        match child {
-            NodeOrToken::Token(token) => {
-                // Prefer the token over trivia, and non empty over zero width.
-                let mut covering = iter::once(token.clone())
-                    .chain(token.leading_trivia())
-                    .chain(token.trailing_trivia())
-                    .filter(|it| it.text_range().contains_range(range));
-                let first = covering.next()?;
-                let res = if first.text_range().is_empty() {
-                    covering.find(|it| !it.text_range().is_empty()).unwrap_or(first)
-                } else {
-                    first
-                };
-                Some(res.into())
-            }
-            child => Some(child),
-        }
-    }
+  }
 }
 
 impl SyntaxToken {
-    fn new(
-        green: &GreenTokenData,
-        parent: SyntaxNode,
-        index: u32,
-        offset: TextSize,
-    ) -> SyntaxToken {
-        let parent = ManuallyDrop::new(parent);
-        let green = Green::Token { ptr: green.into() };
-        SyntaxToken { ptr: NodeData::new(Some(parent.ptr), index, offset, green) }
-    }
+  /// Share the chosen token position after selection.
+  fn attach<A: CursorStorage>(record: TokenData) -> Result<Self, A::Error> {
+    Ok(Self {
+      data: A::allocate(record)?,
+    })
+  }
 
-    fn new_trivia(
-        green: &GreenTokenData,
-        parent: SyntaxToken,
-        index: u32,
-        offset: TextSize,
-    ) -> SyntaxToken {
-        let parent = ManuallyDrop::new(parent);
-        let green = Green::Token { ptr: green.into() };
-        SyntaxToken { ptr: NodeData::new(Some(parent.ptr), index, offset, green) }
+  /// Prefer an ordinary token over its trivia, and nonempty pieces over zero-width candidates.
+  fn covering<A: CursorStorage>(self, range: TextRange) -> Result<Option<Self>, A::Error> {
+    let own = self.text_range();
+    if !own.is_empty() && own.contains_range(range) {
+      return Ok(Some(self));
     }
+    let mut pieces = self
+      .before()
+      .chain(self.after())
+      .filter(|piece| TextRange::at(piece.offset, piece.green.text_len()).contains_range(range));
+    let first = pieces.next();
+    let selected = match first {
+      Some(piece) if piece.green.text_len() == TextSize::default() => pieces
+        .find(|other| other.green.text_len() != TextSize::default())
+        .or(Some(piece)),
+      candidate => candidate,
+    };
+    if own.contains_range(range)
+      && selected
+        .as_ref()
+        .is_none_or(|piece| piece.green.text_len() == TextSize::default())
+    {
+      return Ok(Some(self));
+    }
+    selected.map(Self::attach::<A>).transpose()
+  }
 
-    #[inline]
-    fn data(&self) -> &NodeData {
-        unsafe { self.ptr.as_ref() }
-    }
+  /// A trivia token has its own allocation and offset.
+  fn key(&self) -> (*const (), TextSize) {
+    (self.green().identity(), self.data.offset)
+  }
 
-    pub fn replace_with(&self, replacement: GreenToken) -> GreenNode {
-        assert_eq!(self.kind(), replacement.kind());
-        assert!(!self.is_trivia(), "cannot replace a trivia view; replace its owning token");
-        let parent = self.parent().unwrap();
-        let me: u32 = self.data().index();
+  /// Rebuild the ancestor path after replacing this token.
+  ///
+  /// # Panics
+  ///
+  /// Panics when replacing attached trivia, changing the kind, or exceeding the source coordinate
+  /// space.
+  #[must_use]
+  #[allow(
+    clippy::panic,
+    reason = "Upstream token replacement must return a complete root and rejects incompatible leaves."
+  )]
+  pub fn replace_with(&self, replacement: GreenToken) -> GreenNode {
+    self.try_replace_with(replacement).unwrap_or_else(|error| panic!("{error}"))
+  }
 
-        let new_parent = parent.green_ref().replace_child(me as usize, replacement.into());
-        parent.replace_with(new_parent)
-    }
+  /// Replace a leaf occupying a child slot and reconstruct its ancestors.
+  ///
+  /// # Errors
+  ///
+  /// Rejects kind changes and attached trivia before rebuilding the parent.
+  pub fn try_replace_with(&self, replacement: GreenToken) -> Result<GreenNode, GreenError> {
+    check_replacement(self.kind(), replacement.kind())?;
+    let slot = self.index().ok_or(GreenError::AttachedTrivia)?;
+    let parent = self.data.containing_node();
+    let new_parent = parent.green().try_replace_child(slot, replacement.into())?;
+    parent.try_replace_with(new_parent)
+  }
 
-    #[inline]
-    pub fn is_trivia(&self) -> bool {
-        self.data().parent().is_some_and(|parent| matches!(parent.green, Green::Token { .. }))
-    }
+  /// Whether this leaf belongs to another token.
+  #[inline]
+  #[must_use]
+  pub fn is_trivia(&self) -> bool {
+    self.data.parent.as_token().is_some()
+  }
 
-    #[inline]
-    pub fn kind(&self) -> SyntaxKind {
-        self.data().kind()
-    }
+  /// Raw kind of this token.
+  #[inline]
+  #[must_use]
+  pub fn kind(&self) -> SyntaxKind {
+    self.green().kind()
+  }
 
-    #[inline]
-    pub fn text_range(&self) -> TextRange {
-        self.green().text_range() + self.data().offset()
-    }
+  /// Range of the token text excluding attached trivia.
+  #[inline]
+  #[must_use]
+  pub fn text_range(&self) -> TextRange {
+    let relative = self.green().text_range();
+    let start = TextRange::at(self.data.offset, relative.start()).end();
+    TextRange::at(start, relative.len())
+  }
 
-    #[inline]
-    pub fn text_range_including_trivia(&self) -> TextRange {
-        TextRange::at(self.data().offset(), self.green().text_len_including_trivia())
-    }
+  /// Range of the entire token including attached trivia.
+  #[inline]
+  #[must_use]
+  pub fn text_range_including_trivia(&self) -> TextRange {
+    TextRange::at(self.data.offset, self.green().text_len_including_trivia())
+  }
 
-    #[inline]
-    pub fn index(&self) -> Option<usize> {
-        (!self.is_trivia()).then(|| self.data().index() as usize)
-    }
+  /// Child slot in the enclosing node. Attached trivia has no child slot.
+  #[inline]
+  #[must_use]
+  pub fn index(&self) -> Option<usize> {
+    (!self.is_trivia()).then_some(self.data.index)
+  }
 
-    #[inline]
-    pub fn text(&self) -> &str {
-        match self.data().green().as_token() {
-            Some(it) => it.text(),
-            None => {
-                debug_assert!(
-                    false,
-                    "corrupted tree: a node thinks it is a token: {:?}",
-                    self.data().green().as_node().unwrap().to_string()
-                );
-                ""
-            }
-        }
-    }
+  /// Borrow the text of this token.
+  #[inline]
+  #[must_use]
+  pub fn text(&self) -> &str {
+    self.green().text()
+  }
 
-    pub fn text_including_trivia(&self) -> String {
-        self.tokens_including_trivia().map(|trivia| trivia.text().to_owned()).collect()
-    }
+  /// Render all text owned by this token.
+  #[must_use]
+  pub fn text_including_trivia(&self) -> String {
+    self.green().to_string()
+  }
 
-    #[inline]
-    pub fn green(&self) -> &GreenTokenData {
-        self.data().green().into_token().unwrap()
-    }
+  /// Borrow the green token.
+  #[inline]
+  #[must_use]
+  pub fn green(&self) -> &GreenTokenData {
+    &self.data.green
+  }
 
-    #[inline]
-    pub fn parent(&self) -> Option<SyntaxNode> {
-        self.data().parent_node()
-    }
+  /// Nearest enclosing node.
+  #[inline]
+  #[must_use]
+  pub fn parent(&self) -> Option<SyntaxNode> {
+    self
+      .data
+      .parent
+      .as_node()
+      .or_else(|| self.data.parent.as_token()?.data.parent.as_node())
+      .cloned()
+  }
 
-    #[inline]
-    pub fn ancestors(&self) -> impl Iterator<Item = SyntaxNode> {
-        std::iter::successors(self.parent(), SyntaxNode::parent)
-    }
+  /// Visit the enclosing node and its ancestors.
+  #[inline]
+  pub fn ancestors(&self) -> impl Iterator<Item = SyntaxNode> + use<> {
+    iter::successors(self.parent(), SyntaxNode::parent)
+  }
 
-    pub fn owning_node(&self) -> Option<SyntaxNode> {
-        if !self.is_trivia() {
-            return self.parent();
-        }
-        match (self.prev_non_trivia_token(), self.next_non_trivia_token()) {
-            (Some(prev), Some(next)) => {
-                prev.ancestors().find(|it| it.text_range().contains_range(next.text_range()))
-            }
-            (Some(other), None) | (None, Some(other)) => other.ancestors().last(),
-            (None, None) => None,
-        }
+  /// Find the node enclosing the tokens adjacent to this trivia.
+  #[must_use]
+  pub fn owning_node(&self) -> Option<SyntaxNode> {
+    if !self.is_trivia() {
+      return self.parent();
     }
+    match (self.prev_non_trivia_token(), self.next_non_trivia_token()) {
+      (Some(prev), Some(next)) => prev.ancestors().find(|it| it.text_range().contains_range(next.text_range())),
+      (Some(other), None) | (None, Some(other)) => other.ancestors().last(),
+      (None, None) => None,
+    }
+  }
 
-    #[inline]
-    pub fn tree_top(&self) -> SyntaxNode {
-        self.ancestors().last().unwrap()
-    }
+  /// Root containing this token.
+  #[inline]
+  #[must_use]
+  pub fn tree_top(&self) -> SyntaxNode {
+    self.data.containing_node().tree_top()
+  }
 
-    pub fn next_sibling_or_token(&self) -> Option<SyntaxElement> {
-        self.data().next_sibling_or_token()
-    }
-    pub fn prev_sibling_or_token(&self) -> Option<SyntaxElement> {
-        self.data().prev_sibling_or_token()
-    }
+  /// Next immediate sibling, if the token occupies a child slot.
+  #[must_use]
+  pub fn next_sibling_or_token(&self) -> Option<SyntaxElement> {
+    self.data.parent.as_node()?.element_at(self.data.index.checked_add(1)?)
+  }
+  /// Previous immediate sibling, if the token occupies a child slot.
+  #[must_use]
+  pub fn prev_sibling_or_token(&self) -> Option<SyntaxElement> {
+    self.data.parent.as_node()?.element_at(self.data.index.checked_sub(1)?)
+  }
 
-    #[inline]
-    pub fn siblings_with_tokens(
-        &self,
-        direction: Direction,
-    ) -> impl Iterator<Item = SyntaxElement> {
-        let me: SyntaxElement = self.clone().into();
-        iter::successors(Some(me), move |el| match direction {
-            Direction::Next => el.next_sibling_or_token(),
-            Direction::Prev => el.prev_sibling_or_token(),
-        })
-    }
+  #[inline]
+  /// Walk adjacent siblings starting with this token.
+  pub fn siblings_with_tokens(&self, direction: Direction) -> impl Iterator<Item = SyntaxElement> + use<> {
+    sibling_elements(self.clone().into(), direction)
+  }
 
-    pub fn next_token(&self) -> Option<SyntaxToken> {
-        if let (Some(leading), Some(owner)) =
-            (self.data().in_leading_trivia(), self.data().parent_token())
-        {
-            let index = self.data().index() as usize;
-            return if leading {
-                owner.leading_trivia().nth(index + 1).or(Some(owner))
-            } else {
-                let leading = owner.green().leading_trivia().len();
-                owner.trailing_trivia().nth(index + 1 - leading).or_else(|| {
-                    owner.next_non_trivia_token().map(SyntaxToken::first_token_including_trivia)
-                })
-            };
-        }
-        self.trailing_trivia()
-            .next()
-            .or_else(|| self.next_non_trivia_token().map(SyntaxToken::first_token_including_trivia))
+  /// Next token in source order including trivia.
+  #[must_use]
+  pub fn next_token(&self) -> Option<Self> {
+    if let (Some(leading), Some(owner)) = (self.data.in_leading_trivia(), self.data.parent_token()) {
+      let index = self.data.index.checked_add(1)?;
+      return if leading {
+        owner.leading_trivia().nth(index).or(Some(owner))
+      } else {
+        let before = owner.green().leading_trivia().len();
+        owner
+          .trailing_trivia()
+          .nth(index.checked_sub(before)?)
+          .or_else(|| owner.next_non_trivia_token().map(Self::first_token_including_trivia))
+      };
     }
-    pub fn prev_token(&self) -> Option<SyntaxToken> {
-        if let (Some(leading), Some(owner)) =
-            (self.data().in_leading_trivia(), self.data().parent_token())
-        {
-            let index = (self.data().index() as usize).checked_sub(1);
-            return if leading {
-                index.and_then(|it| owner.leading_trivia().nth(it)).or_else(|| {
-                    owner.prev_non_trivia_token().map(SyntaxToken::last_token_including_trivia)
-                })
-            } else {
-                let leading = owner.green().leading_trivia().len();
-                index
-                    .and_then(|it| owner.trailing_trivia().nth(it.checked_sub(leading)?))
-                    .or(Some(owner))
-            };
-        }
-        self.leading_trivia()
-            .next_back()
-            .or_else(|| self.prev_non_trivia_token().map(SyntaxToken::last_token_including_trivia))
+    self
+      .trailing_trivia()
+      .next()
+      .or_else(|| self.next_non_trivia_token().map(Self::first_token_including_trivia))
+  }
+  /// Previous token in source order including trivia.
+  #[must_use]
+  pub fn prev_token(&self) -> Option<Self> {
+    if let (Some(leading), Some(owner)) = (self.data.in_leading_trivia(), self.data.parent_token()) {
+      let index = self.data.index.checked_sub(1);
+      return if leading {
+        index
+          .and_then(|it| owner.leading_trivia().nth(it))
+          .or_else(|| owner.prev_non_trivia_token().map(Self::last_token_including_trivia))
+      } else {
+        let before = owner.green().leading_trivia().len();
+        index
+          .and_then(|it| owner.trailing_trivia().nth(it.checked_sub(before)?))
+          .or(Some(owner))
+      };
     }
+    self
+      .leading_trivia()
+      .next_back()
+      .or_else(|| self.prev_non_trivia_token().map(Self::last_token_including_trivia))
+  }
 
-    pub fn next_non_trivia_token(&self) -> Option<SyntaxToken> {
-        self.data().next_non_trivia_token()
-    }
+  /// Next token in source order excluding attached trivia.
+  #[must_use]
+  pub fn next_non_trivia_token(&self) -> Option<Self> {
+    direct(self.adjacent_non_trivia::<Direct>(Direction::Next))
+  }
 
-    pub fn prev_non_trivia_token(&self) -> Option<SyntaxToken> {
-        self.data().prev_non_trivia_token()
-    }
+  /// Previous token in source order excluding attached trivia.
+  #[must_use]
+  pub fn prev_non_trivia_token(&self) -> Option<Self> {
+    direct(self.adjacent_non_trivia::<Direct>(Direction::Prev))
+  }
 
-    pub fn trivia_before(&self) -> impl DoubleEndedIterator<Item = SyntaxToken> {
-        debug_assert!(!self.is_trivia(), "trivia_before is defined for non-trivia tokens");
-        let prev = self.prev_non_trivia_token().map(|it| it.trailing_trivia());
-        prev.into_iter().flatten().chain(self.leading_trivia())
+  /// From trivia, walk toward the owner or past it according to its side.
+  fn adjacent_non_trivia<A: CursorStorage>(&self, direction: Direction) -> Result<Option<Self>, A::Error> {
+    match self.data.in_leading_trivia() {
+      Some(leading) if leading == (direction == Direction::Next) => Ok(self.data.parent_token()),
+      Some(_) => adjacent_token::<A>(self.data.parent.clone(), direction),
+      None => adjacent_token::<A>(self.clone().into(), direction),
     }
+  }
 
-    pub fn trivia_after(&self) -> impl DoubleEndedIterator<Item = SyntaxToken> {
-        debug_assert!(!self.is_trivia(), "trivia_after is defined for non-trivia tokens");
-        let next = self.next_non_trivia_token().map(|it| it.leading_trivia());
-        self.trailing_trivia().chain(next.into_iter().flatten())
+  /// Validate the owning leaf before walking the two lists on the chosen boundary.
+  pub(crate) fn try_trivia(&self, direction: Direction) -> Result<impl Iterator<Item = Result<Self, CursorError>> + use<>, CursorError> {
+    if self.is_trivia() {
+      return Err(CursorError::AttachedTrivia);
     }
+    let mut pieces = self.boundary_trivia::<Checked>(direction)?;
+    let mut failed = false;
+    Ok(iter::from_fn(move || {
+      if failed {
+        return None;
+      }
+      let step = Self::attach::<Checked>(pieces.next()?);
+      failed = step.is_err();
+      Some(step)
+    }))
+  }
 
-    fn first_token_including_trivia(self) -> SyntaxToken {
-        let first = self.leading_trivia().next();
-        first.unwrap_or(self)
-    }
-    fn last_token_including_trivia(self) -> SyntaxToken {
-        let last = self.trailing_trivia().next_back();
-        last.unwrap_or(self)
-    }
+  /// Join the trailing pieces of the left token with the leading pieces of the right token.
+  fn boundary_trivia<A: CursorStorage>(
+    &self,
+    direction: Direction,
+  ) -> Result<impl DoubleEndedIterator<Item = TokenData> + use<A>, A::Error> {
+    let neighbor = self.adjacent_non_trivia::<A>(direction)?;
+    let (before, after) = match direction {
+      Direction::Prev => (neighbor.as_ref().map(Self::after), Some(self.before())),
+      Direction::Next => (Some(self.after()), neighbor.as_ref().map(Self::before)),
+    };
+    Ok(before.into_iter().chain(after).flatten())
+  }
 
-    pub(crate) fn tokens_including_trivia(&self) -> impl DoubleEndedIterator<Item = SyntaxToken> {
-        self.leading_trivia().chain(iter::once(self.clone())).chain(self.trailing_trivia())
-    }
+  /// Apply the debug-only precondition shared by the two upstream trivia queries.
+  #[allow(
+    clippy::disallowed_macros,
+    reason = "Upstream checks the ordinary-token precondition only in debug builds."
+  )]
+  #[track_caller]
+  fn upstream_trivia(&self, direction: Direction) -> impl DoubleEndedIterator<Item = Self> + use<> {
+    debug_assert!(!self.is_trivia(), "{} is defined for non-trivia tokens", match direction {
+      Direction::Prev => "trivia_before",
+      Direction::Next => "trivia_after",
+    });
+    direct(self.boundary_trivia::<Direct>(direction)).map(|piece| direct(Self::attach::<Direct>(piece)))
+  }
 
-    fn token_at_offset(&self, offset: TextSize) -> TokenAtOffset<SyntaxToken> {
-        let mut tokens = self.tokens_including_trivia().filter(|token| {
-            let range = token.text_range();
-            !range.is_empty() && range.start() <= offset && offset <= range.end()
-        });
-        let Some(left) = tokens.next() else {
-            return TokenAtOffset::None;
-        };
-        match tokens.next() {
-            Some(right) => TokenAtOffset::Between(left, right),
-            None => TokenAtOffset::Single(left),
-        }
-    }
+  /// Trivia between the previous token and this ordinary token.
+  ///
+  /// # Panics
+  ///
+  /// A debug build rejects an attached token as the right endpoint.
+  pub fn trivia_before(&self) -> impl DoubleEndedIterator<Item = Self> + use<> {
+    self.upstream_trivia(Direction::Prev)
+  }
 
-    pub fn leading_trivia(
-        &self,
-    ) -> impl DoubleEndedIterator<Item = SyntaxToken> + ExactSizeIterator {
-        let owner = self.clone();
-        let start = self.data().offset();
-        (0..self.green().leading_trivia().len()).map(move |index| {
-            let trivia = owner.green().leading_trivia();
-            let offset = start + trivia[..index].iter().map(|it| it.text_len()).sum::<TextSize>();
-            SyntaxToken::new_trivia(&trivia[index], owner.clone(), index as u32, offset)
-        })
-    }
+  /// Trivia between this token and the next one.
+  ///
+  /// # Panics
+  ///
+  /// In debug builds, panics if this token is itself trivia.
+  pub fn trivia_after(&self) -> impl DoubleEndedIterator<Item = Self> + use<> {
+    self.upstream_trivia(Direction::Next)
+  }
 
-    pub fn trailing_trivia(
-        &self,
-    ) -> impl DoubleEndedIterator<Item = SyntaxToken> + ExactSizeIterator {
-        let owner = self.clone();
-        let start = self.text_range().end();
-        let leading = self.green().leading_trivia().len();
-        (0..self.green().trailing_trivia().len()).map(move |index| {
-            let trivia = owner.green().trailing_trivia();
-            let offset = start + trivia[..index].iter().map(|it| it.text_len()).sum::<TextSize>();
-            SyntaxToken::new_trivia(&trivia[index], owner.clone(), (leading + index) as u32, offset)
-        })
+  /// Start of the token's full source extent.
+  fn first_token_including_trivia(self) -> Self {
+    let first = self.leading_trivia().next();
+    first.unwrap_or(self)
+  }
+  /// End of the token's full source extent.
+  fn last_token_including_trivia(self) -> Self {
+    let last = self.trailing_trivia().next_back();
+    last.unwrap_or(self)
+  }
+
+  /// Trivia attached to the start of this token.
+  pub fn leading_trivia(&self) -> impl DoubleEndedIterator<Item = Self> + ExactSizeIterator + use<> {
+    self.before().map(|piece| direct(Self::attach::<Direct>(piece)))
+  }
+
+  /// Positions before the plain token text.
+  #[allow(
+    clippy::single_call_fn,
+    reason = "Leading trivia iterators and inter-token boundaries share the same initial byte and index ranges."
+  )]
+  fn before(&self) -> Trivia {
+    Trivia {
+      owner:   self.clone(),
+      pieces:  GreenTokenData::leading_trivia,
+      indices: 0..self.green().leading_trivia().len(),
+      base:    0,
+      bytes:   self.data.offset..self.text_range().start(),
     }
+  }
+
+  /// Trivia attached to the end of this token.
+  pub fn trailing_trivia(&self) -> impl DoubleEndedIterator<Item = Self> + ExactSizeIterator + use<> {
+    self.after().map(|piece| direct(Self::attach::<Direct>(piece)))
+  }
+
+  /// Positions following the plain token text.
+  #[allow(
+    clippy::single_call_fn,
+    reason = "Trailing trivia iterators and inter-token boundaries share the same byte range and leading index adjustment."
+  )]
+  fn after(&self) -> Trivia {
+    Trivia {
+      owner:   self.clone(),
+      pieces:  GreenTokenData::trailing_trivia,
+      indices: 0..self.green().trailing_trivia().len(),
+      base:    self.green().leading_trivia().len(),
+      bytes:   self.text_range().end()..self.text_range_including_trivia().end(),
+    }
+  }
 }
 
+/// Independent front and back byte boundaries make mixed-direction walks linear.
+struct Trivia {
+  /// Token carrying these pieces.
+  owner:   SyntaxToken,
+  /// Select the leading or trailing slice from the shared token.
+  pieces:  fn(&GreenTokenData) -> &[GreenToken],
+  /// Remaining positions in the selected slice.
+  indices: Range<usize>,
+  /// Number of preceding pieces from the other slice.
+  base:    usize,
+  /// Source extent not yet yielded.
+  bytes:   Range<TextSize>,
+}
+
+impl Iterator for Trivia {
+  type Item = TokenData;
+
+  fn next(&mut self) -> Option<Self::Item> {
+    let index = self.indices.next()?;
+    let token = (self.pieces)(self.owner.green()).get(index)?;
+    let offset = self.bytes.start;
+    self.bytes.start = offset.checked_add(token.text_len())?;
+    Some(TokenData::new(
+      token.clone(),
+      self.owner.clone().into(),
+      self.base.checked_add(index)?,
+      offset,
+    ))
+  }
+
+  fn size_hint(&self) -> (usize, Option<usize>) {
+    self.indices.size_hint()
+  }
+}
+
+impl DoubleEndedIterator for Trivia {
+  fn next_back(&mut self) -> Option<Self::Item> {
+    let index = self.indices.next_back()?;
+    let token = (self.pieces)(self.owner.green()).get(index)?;
+    self.bytes.end = self.bytes.end.checked_sub(token.text_len())?;
+    Some(TokenData::new(
+      token.clone(),
+      self.owner.clone().into(),
+      self.base.checked_add(index)?,
+      self.bytes.end,
+    ))
+  }
+}
+
+impl ExactSizeIterator for Trivia {}
+
 impl SyntaxElement {
-    fn new(
-        element: GreenElementRef<'_>,
-        parent: SyntaxNode,
-        index: u32,
-        offset: TextSize,
-    ) -> SyntaxElement {
-        match element {
-            NodeOrToken::Node(node) => {
-                SyntaxNode::new_child(node, parent, index as u32, offset).into()
-            }
-            NodeOrToken::Token(token) => {
-                SyntaxToken::new(token, parent, index as u32, offset).into()
-            }
-        }
+  /// Attach a green element at an absolute byte position.
+  fn new<A: CursorStorage>(element: GreenElementRef<'_>, parent: SyntaxNode, index: usize, offset: TextSize) -> Result<Self, A::Error> {
+    match element {
+      NodeOrToken::Node(node) => SyntaxNode::new_child::<A>(node, parent, index, offset).map(Self::Node),
+      NodeOrToken::Token(token) => {
+        SyntaxToken::attach::<A>(TokenData::new(token.to_owned(), parent.into(), index, offset)).map(Self::Token)
+      }
     }
+  }
 
-    #[inline]
-    pub fn text_range(&self) -> TextRange {
-        match self {
-            NodeOrToken::Node(it) => it.text_range(),
-            NodeOrToken::Token(it) => it.text_range(),
-        }
-    }
+  syntax_element_methods!(SyntaxKind);
 
-    #[inline]
-    pub fn text_range_including_trivia(&self) -> TextRange {
-        match self {
-            NodeOrToken::Node(it) => it.text_range(),
-            NodeOrToken::Token(it) => it.text_range_including_trivia(),
-        }
-    }
+  /// First token including trivia.
+  #[must_use]
+  pub fn first_token(&self) -> Option<SyntaxToken> {
+    self.first_non_trivia_token().map(SyntaxToken::first_token_including_trivia)
+  }
 
-    #[inline]
-    pub fn text_range_without_outer_trivia(&self) -> TextRange {
-        match self {
-            NodeOrToken::Node(it) => it.text_range_without_outer_trivia(),
-            NodeOrToken::Token(it) => it.text_range(),
-        }
-    }
-
-    #[inline]
-    pub fn index(&self) -> Option<usize> {
-        match self {
-            NodeOrToken::Node(it) => Some(it.index()),
-            NodeOrToken::Token(it) => it.index(),
-        }
-    }
-
-    #[inline]
-    pub fn kind(&self) -> SyntaxKind {
-        match self {
-            NodeOrToken::Node(it) => it.kind(),
-            NodeOrToken::Token(it) => it.kind(),
-        }
-    }
-
-    #[inline]
-    pub fn parent(&self) -> Option<SyntaxNode> {
-        match self {
-            NodeOrToken::Node(it) => it.parent(),
-            NodeOrToken::Token(it) => it.parent(),
-        }
-    }
-
-    #[inline]
-    pub fn ancestors(&self) -> impl Iterator<Item = SyntaxNode> {
-        let first = match self {
-            NodeOrToken::Node(it) => Some(it.clone()),
-            NodeOrToken::Token(it) => it.parent(),
-        };
-        iter::successors(first, SyntaxNode::parent)
-    }
-
-    #[inline]
-    pub fn tree_top(&self) -> SyntaxNode {
-        match self {
-            NodeOrToken::Node(it) => it.tree_top(),
-            NodeOrToken::Token(it) => it.tree_top(),
-        }
-    }
-
-    pub fn first_token(&self) -> Option<SyntaxToken> {
-        match self {
-            NodeOrToken::Node(it) => it.first_token(),
-            NodeOrToken::Token(it) => Some(it.clone().first_token_including_trivia()),
-        }
-    }
-
-    pub fn last_token(&self) -> Option<SyntaxToken> {
-        match self {
-            NodeOrToken::Node(it) => it.last_token(),
-            NodeOrToken::Token(it) => Some(it.clone().last_token_including_trivia()),
-        }
-    }
-
-    pub fn first_non_trivia_token(&self) -> Option<SyntaxToken> {
-        match self {
-            NodeOrToken::Node(it) => it.first_non_trivia_token(),
-            NodeOrToken::Token(it) => Some(it.clone()),
-        }
-    }
-
-    pub fn last_non_trivia_token(&self) -> Option<SyntaxToken> {
-        match self {
-            NodeOrToken::Node(it) => it.last_non_trivia_token(),
-            NodeOrToken::Token(it) => Some(it.clone()),
-        }
-    }
-
-    pub fn next_sibling_or_token(&self) -> Option<SyntaxElement> {
-        match self {
-            NodeOrToken::Node(it) => it.next_sibling_or_token(),
-            NodeOrToken::Token(it) => it.next_sibling_or_token(),
-        }
-    }
-    pub fn prev_sibling_or_token(&self) -> Option<SyntaxElement> {
-        match self {
-            NodeOrToken::Node(it) => it.prev_sibling_or_token(),
-            NodeOrToken::Token(it) => it.prev_sibling_or_token(),
-        }
-    }
-
-    pub fn next_non_trivia_token(&self) -> Option<SyntaxToken> {
-        match self {
-            NodeOrToken::Node(it) => it.next_non_trivia_token(),
-            NodeOrToken::Token(it) => it.next_non_trivia_token(),
-        }
-    }
-    pub fn prev_non_trivia_token(&self) -> Option<SyntaxToken> {
-        match self {
-            NodeOrToken::Node(it) => it.prev_non_trivia_token(),
-            NodeOrToken::Token(it) => it.prev_non_trivia_token(),
-        }
-    }
-
-    pub fn is_trivia(&self) -> bool {
-        match self {
-            NodeOrToken::Node(_) => false,
-            NodeOrToken::Token(it) => it.is_trivia(),
-        }
-    }
-
-    pub fn trivia_before(&self) -> impl DoubleEndedIterator<Item = SyntaxToken> {
-        self.first_non_trivia_token().map(|it| it.trivia_before()).into_iter().flatten()
-    }
-
-    pub fn trivia_after(&self) -> impl DoubleEndedIterator<Item = SyntaxToken> {
-        self.last_non_trivia_token().map(|it| it.trivia_after()).into_iter().flatten()
-    }
-
-    fn token_at_offset(&self, offset: TextSize) -> TokenAtOffset<SyntaxToken> {
-        let range = self.text_range_including_trivia();
-        assert!(range.start() <= offset && offset <= range.end());
-        match self {
-            NodeOrToken::Token(token) => token.token_at_offset(offset),
-            NodeOrToken::Node(node) => node.token_at_offset(offset),
-        }
-    }
+  /// Last token including trivia.
+  #[must_use]
+  pub fn last_token(&self) -> Option<SyntaxToken> {
+    self.last_non_trivia_token().map(SyntaxToken::last_token_including_trivia)
+  }
 }
 
 // region: impls
 
-// Identity semantics for hash & eq
-impl PartialEq for SyntaxNode {
-    #[inline]
-    fn eq(&self, other: &SyntaxNode) -> bool {
-        self.data().key() == other.data().key()
+/// Both cursor families compare and hash the same pair of allocation and byte offset.
+macro_rules! cursor_identity {
+  ($cursor:ty) => {
+    impl PartialEq for $cursor {
+      fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+      }
     }
+    impl Eq for $cursor {}
+    impl Hash for $cursor {
+      fn hash<H: Hasher>(&self, state: &mut H) {
+        self.key().hash(state);
+      }
+    }
+  };
 }
 
-impl Eq for SyntaxNode {}
-
-impl Hash for SyntaxNode {
-    #[inline]
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.data().key().hash(state);
-    }
-}
+cursor_identity!(SyntaxNode);
+cursor_identity!(SyntaxToken);
 
 impl fmt::Debug for SyntaxNode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SyntaxNode")
-            .field("kind", &self.kind())
-            .field("text_range", &self.text_range())
-            .finish()
-    }
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("SyntaxNode")
+      .field("kind", &self.kind())
+      .field("text_range", &self.text_range())
+      .finish()
+  }
 }
 
 impl fmt::Display for SyntaxNode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.text().fmt(f)
-    }
-}
-
-// Identity semantics for hash & eq
-impl PartialEq for SyntaxToken {
-    #[inline]
-    fn eq(&self, other: &SyntaxToken) -> bool {
-        self.data().key() == other.data().key()
-    }
-}
-
-impl Eq for SyntaxToken {}
-
-impl Hash for SyntaxToken {
-    #[inline]
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.data().key().hash(state);
-    }
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    self.text().fmt(f)
+  }
 }
 
 impl fmt::Display for SyntaxToken {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.text_including_trivia(), f)
-    }
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fmt::Display::fmt(self.green(), f)
+  }
 }
 
 impl From<SyntaxNode> for SyntaxElement {
-    #[inline]
-    fn from(node: SyntaxNode) -> SyntaxElement {
-        NodeOrToken::Node(node)
-    }
+  #[inline]
+  fn from(node: SyntaxNode) -> Self {
+    Self::Node(node)
+  }
 }
 
 impl From<SyntaxToken> for SyntaxElement {
-    #[inline]
-    fn from(token: SyntaxToken) -> SyntaxElement {
-        NodeOrToken::Token(token)
-    }
+  #[inline]
+  fn from(token: SyntaxToken) -> Self {
+    Self::Token(token)
+  }
 }
 
 // endregion
 
 // region: iterators
 
+/// A position in a parent's immutable child list. Both cursor policies defer
+/// allocation until the caller actually requests the next item.
 #[derive(Clone, Debug)]
-pub struct SyntaxNodeChildren {
-    next: Option<SyntaxNode>,
+pub(crate) struct ChildSlots {
+  /// Keeps the green child list and parent chain alive.
+  parent: SyntaxNode,
+  /// Taking the slot before a fallible step makes both exhaustion and errors terminal.
+  next:   Option<usize>,
 }
 
-impl SyntaxNodeChildren {
-    fn new(parent: SyntaxNode) -> SyntaxNodeChildren {
-        SyntaxNodeChildren { next: parent.first_child() }
+impl ChildSlots {
+  /// Begin at the first physical slot, even in an empty node.
+  pub(crate) const fn new(parent: SyntaxNode) -> Self {
+    Self {
+      parent,
+      next: Some(0),
     }
+  }
+
+  /// Node-only traversal advances past skipped tokens as well as the selected node.
+  fn next_node<A: CursorStorage>(&mut self) -> Option<Result<SyntaxNode, A::Error>> {
+    let child = self
+      .parent
+      .child_from_with::<A>(self.next.take()?, Direction::Next)
+      .transpose()?;
+    if let Ok(ref node) = child {
+      self.next = node.index().checked_add(1);
+    }
+    Some(child)
+  }
+
+  /// A mixed traversal visits every slot exactly once.
+  fn next_element<A: CursorStorage>(&mut self) -> Option<Result<SyntaxElement, A::Error>> {
+    let slot = self.next.take()?;
+    let child = self.parent.element_at_with::<A>(slot).transpose()?;
+    if child.is_ok() {
+      self.next = slot.checked_add(1);
+    }
+    Some(child)
+  }
+
+  /// Retain the actual failed step for a checked node iterator.
+  pub(crate) fn try_node(&mut self) -> Option<Result<SyntaxNode, CursorError>> {
+    self.next_node::<Checked>()
+  }
+
+  /// Retain the actual failed step for a checked mixed iterator.
+  pub(crate) fn try_element(&mut self) -> Option<Result<SyntaxElement, CursorError>> {
+    self.next_element::<Checked>()
+  }
+}
+
+/// Direct child nodes.
+#[derive(Clone, Debug)]
+pub struct SyntaxNodeChildren {
+  /// Direct node selection.
+  slots: ChildSlots,
 }
 
 impl Iterator for SyntaxNodeChildren {
-    type Item = SyntaxNode;
-    fn next(&mut self) -> Option<SyntaxNode> {
-        self.next.take().map(|next| {
-            self.next = next.next_sibling();
-            next
-        })
-    }
+  type Item = SyntaxNode;
+  fn next(&mut self) -> Option<SyntaxNode> {
+    self.slots.next_node::<Direct>().map(direct)
+  }
 }
 
 #[derive(Clone, Debug)]
+/// Direct child nodes and tokens.
 pub struct SyntaxElementChildren {
-    next: Option<SyntaxElement>,
-}
-
-impl SyntaxElementChildren {
-    fn new(parent: SyntaxNode) -> SyntaxElementChildren {
-        SyntaxElementChildren { next: parent.first_child_or_token() }
-    }
+  /// Direct child selection, including tokens.
+  slots: ChildSlots,
 }
 
 impl Iterator for SyntaxElementChildren {
-    type Item = SyntaxElement;
-    fn next(&mut self) -> Option<SyntaxElement> {
-        self.next.take().map(|next| {
-            self.next = next.next_sibling_or_token();
-            next
-        })
-    }
+  type Item = SyntaxElement;
+  fn next(&mut self) -> Option<SyntaxElement> {
+    self.slots.next_element::<Direct>().map(direct)
+  }
 }
 
+/// Shared preorder state for traversals with and without token visits.
+#[derive(Debug, Clone)]
+pub(crate) struct Walk<T> {
+  /// Stop after leaving this subtree.
+  start:        T,
+  /// Last emitted event. Once started, absence means traversal has stopped.
+  previous:     Option<WalkEvent<T>>,
+  /// No cursor allocation is needed until the caller advances beyond the root.
+  started:      bool,
+  /// The caller requested an immediate leave.
+  skip_subtree: bool,
+}
+
+impl<T: Clone + Eq> Walk<T> {
+  /// Begin by entering the selected root.
+  pub(crate) const fn new(start: T) -> Self {
+    Self {
+      start,
+      previous: None,
+      started: false,
+      skip_subtree: false,
+    }
+  }
+
+  /// Check the event before recording a skip, so invalid requests do not change traversal.
+  pub(crate) fn request_skip(&mut self, is_branch: impl FnOnce(&T) -> bool) -> Result<(), TraversalError> {
+    let Some(WalkEvent::Enter(ref current)) = self.previous else {
+      return Err(TraversalError::NoNodeSubtree);
+    };
+    if !is_branch(current) {
+      return Err(TraversalError::NoNodeSubtree);
+    }
+    if self.skip_subtree {
+      return Err(TraversalError::SkipAlreadyRequested);
+    }
+    self.skip_subtree = true;
+    Ok(())
+  }
+
+  /// Compute the next event only on demand. Taking the current event before a
+  /// fallible descent makes a failed step terminal without losing its predecessor.
+  pub(crate) fn advance<E>(
+    &mut self,
+    child: impl FnOnce(&T) -> Result<Option<T>, E>,
+    sibling: impl FnOnce(&T) -> Result<Option<T>, E>,
+    parent: impl Fn(&T) -> Option<T>,
+  ) -> Result<Option<WalkEvent<T>>, E> {
+    let next = match self.previous.take() {
+      None if !self.started => Some(WalkEvent::Enter(self.start.clone())),
+      None => None,
+      Some(WalkEvent::Enter(node)) if self.skip_subtree => Some(WalkEvent::Leave(node)),
+      Some(WalkEvent::Enter(node)) => Some(child(&node)?.map_or(WalkEvent::Leave(node), WalkEvent::Enter)),
+      Some(WalkEvent::Leave(node)) if node == self.start => None,
+      Some(WalkEvent::Leave(node)) => sibling(&node)?
+        .map(WalkEvent::Enter)
+        .or_else(|| parent(&node).map(WalkEvent::Leave)),
+    };
+    self.started = true;
+    self.skip_subtree = false;
+    self.previous.clone_from(&next);
+    Ok(next)
+  }
+}
+
+/// Enter and leave events for nodes.
 #[derive(Debug, Clone)]
 pub struct Preorder {
-    start: SyntaxNode,
-    next: Option<WalkEvent<SyntaxNode>>,
-    skip_subtree: bool,
+  /// Traversal restricted to nodes.
+  walk: Walk<SyntaxNode>,
 }
 
 impl Preorder {
-    fn new(start: SyntaxNode) -> Preorder {
-        let next = Some(WalkEvent::Enter(start.clone()));
-        Preorder { start, next, skip_subtree: false }
-    }
-
-    pub fn skip_subtree(&mut self) {
-        self.skip_subtree = true;
-    }
-
-    #[cold]
-    fn do_skip(&mut self) {
-        self.next = self.next.take().map(|next| match next {
-            WalkEvent::Enter(first_child) => WalkEvent::Leave(first_child.parent().unwrap()),
-            WalkEvent::Leave(parent) => WalkEvent::Leave(parent),
-        })
-    }
+  /// Skip the children of the node just entered.
+  pub const fn skip_subtree(&mut self) {
+    self.walk.skip_subtree = true;
+  }
 }
 
 impl Iterator for Preorder {
-    type Item = WalkEvent<SyntaxNode>;
+  type Item = WalkEvent<SyntaxNode>;
 
-    fn next(&mut self) -> Option<WalkEvent<SyntaxNode>> {
-        if self.skip_subtree {
-            self.do_skip();
-            self.skip_subtree = false;
-        }
-        let next = self.next.take();
-        self.next = next.as_ref().and_then(|next| {
-            Some(match next {
-                WalkEvent::Enter(node) => match node.first_child() {
-                    Some(child) => WalkEvent::Enter(child),
-                    None => WalkEvent::Leave(node.clone()),
-                },
-                WalkEvent::Leave(node) => {
-                    if node == &self.start {
-                        return None;
-                    }
-                    match node.next_sibling() {
-                        Some(sibling) => WalkEvent::Enter(sibling),
-                        None => WalkEvent::Leave(node.parent()?),
-                    }
-                }
-            })
-        });
-        next
-    }
+  fn next(&mut self) -> Option<WalkEvent<SyntaxNode>> {
+    direct(
+      self
+        .walk
+        .advance(|node| Ok(node.first_child()), |node| Ok(node.next_sibling()), SyntaxNode::parent),
+    )
+  }
 }
 
 #[derive(Debug, Clone)]
+/// Enter and leave events for nodes and tokens.
 pub struct PreorderWithTokens {
-    start: SyntaxElement,
-    next: Option<WalkEvent<SyntaxElement>>,
-    skip_subtree: bool,
+  /// Traversal over both element kinds.
+  walk: Walk<SyntaxElement>,
 }
 
 impl PreorderWithTokens {
-    fn new(start: SyntaxNode) -> PreorderWithTokens {
-        let next = Some(WalkEvent::Enter(start.clone().into()));
-        PreorderWithTokens { start: start.into(), next, skip_subtree: false }
-    }
-
-    pub fn skip_subtree(&mut self) {
-        self.skip_subtree = true;
-    }
-
-    #[cold]
-    fn do_skip(&mut self) {
-        self.next = self.next.take().map(|next| match next {
-            WalkEvent::Enter(first_child) => WalkEvent::Leave(first_child.parent().unwrap().into()),
-            WalkEvent::Leave(parent) => WalkEvent::Leave(parent),
-        })
-    }
+  /// Skip the children of the node just entered.
+  pub const fn skip_subtree(&mut self) {
+    self.walk.skip_subtree = true;
+  }
 }
 
 impl Iterator for PreorderWithTokens {
-    type Item = WalkEvent<SyntaxElement>;
+  type Item = WalkEvent<SyntaxElement>;
 
-    fn next(&mut self) -> Option<WalkEvent<SyntaxElement>> {
-        if self.skip_subtree {
-            self.do_skip();
-            self.skip_subtree = false;
-        }
-        let next = self.next.take();
-        self.next = next.as_ref().and_then(|next| {
-            Some(match next {
-                WalkEvent::Enter(el) => match el {
-                    NodeOrToken::Node(node) => match node.first_child_or_token() {
-                        Some(child) => WalkEvent::Enter(child),
-                        None => WalkEvent::Leave(node.clone().into()),
-                    },
-                    NodeOrToken::Token(token) => WalkEvent::Leave(token.clone().into()),
-                },
-                WalkEvent::Leave(el) if el == &self.start => return None,
-                WalkEvent::Leave(el) => match el.next_sibling_or_token() {
-                    Some(sibling) => WalkEvent::Enter(sibling),
-                    None => WalkEvent::Leave(el.parent()?.into()),
-                },
-            })
-        });
-        next
-    }
+  fn next(&mut self) -> Option<WalkEvent<SyntaxElement>> {
+    direct(self.walk.advance(
+      |element| Ok(element.as_node().and_then(SyntaxNode::first_child_or_token)),
+      |element| Ok(element.next_sibling_or_token()),
+      |element| element.parent().map(SyntaxElement::from),
+    ))
+  }
 }
 // endregion
+
+#[cfg(test)]
+mod tests {
+  use strict_test_support::PredicateFailure;
+  use strict_test_support::ensure_that;
+
+  use super::RangeError;
+  use super::SyntaxNode;
+  use crate::GreenError;
+  use crate::GreenNodeBuilder;
+  use crate::GreenToken;
+  use crate::SyntaxKind;
+  use crate::TextRange;
+  use crate::WalkEvent;
+
+  #[test]
+  fn failed_descent_is_reported_once_after_the_enter_event() -> Result<(), PredicateFailure<SyntaxNode>> {
+    let root = source_tree();
+    let mut walk = super::Walk::new(root.clone());
+    let mut advance = || {
+      walk.advance(
+        |_| Err(super::CursorError::AllocationFailed),
+        |node| Ok(node.next_sibling()),
+        SyntaxNode::parent,
+      )
+    };
+    ensure_that(
+      root,
+      "a failed cursor cannot be mistaken for a leaf or restart the walk",
+      |source| {
+        matches!(advance(), Ok(Some(WalkEvent::Enter(node))) if node == *source)
+          && matches!(advance(), Err(super::CursorError::AllocationFailed))
+          && matches!(advance(), Ok(None))
+      },
+    )
+    .map(drop)
+  }
+
+  /// An empty sibling, one token with multibyte trivia, and a final leaf.
+  fn source_tree() -> SyntaxNode {
+    let mut builder = GreenNodeBuilder::new();
+    let space = SyntaxKind(4);
+    builder.start_node(SyntaxKind(0));
+    builder.start_node(SyntaxKind(1));
+    builder.finish_node();
+    builder.start_node(SyntaxKind(2));
+    builder.token_with_trivia(SyntaxKind(3), "x", [(space, "\u{3bb}"), (space, " ")], [
+      (space, "\n"),
+      (space, "\u{754c}"),
+    ]);
+    builder.finish_node();
+    builder.token(SyntaxKind(5), "z");
+    builder.finish_node();
+    SyntaxNode::new_root(builder.finish())
+  }
+
+  #[test]
+  fn locate_trivia_and_both_sides_of_token_boundaries() -> Result<(), PredicateFailure<SyntaxNode>> {
+    ensure_that(
+      source_tree(),
+      "skip empty siblings and retain both leaves touching a byte boundary",
+      |tree| {
+        let at = |offset: u32| {
+          tree
+            .token_at_offset(offset.into())
+            .map(|token| token.text().to_owned())
+            .collect::<Vec<_>>()
+        };
+        at(0) == ["\u{3bb}"]
+          && at(1) == ["\u{3bb}"]
+          && at(2) == ["\u{3bb}", " "]
+          && at(3) == [" ", "x"]
+          && at(4) == ["x", "\n"]
+          && at(5) == ["\n", "\u{754c}"]
+          && at(8) == ["\u{754c}", "z"]
+          && at(9) == ["z"]
+          && tree.text_without_outer_trivia() == "x\n\u{754c}z"
+      },
+    )
+    .map(drop)
+  }
+
+  #[test]
+  fn checked_queries_and_replacements_preserve_invalid_inputs() -> Result<(), PredicateFailure<SyntaxNode>> {
+    let tree = source_tree();
+    let offset = 10.into();
+    let requested = TextRange::empty(offset);
+    let valid = tree.text_range();
+    ensure_that(
+      tree,
+      "reject out-of-range coordinates, kind changes, and trivia replacements",
+      |source| {
+        let Some(owner) = source.first_non_trivia_token() else {
+          return false;
+        };
+        let Some(trivia) = source.first_token() else { return false };
+        source.try_token_at_offset(offset).err()
+          == Some(RangeError::OffsetOutOfBounds {
+            offset,
+            valid,
+          })
+          && source.try_covering_element(requested)
+            == Err(RangeError::RangeOutOfBounds {
+              requested,
+              valid,
+            })
+          && trivia.try_replace_with(GreenToken::new(trivia.kind(), " ")) == Err(GreenError::AttachedTrivia)
+          && owner.try_replace_with(GreenToken::new(SyntaxKind(9), "y"))
+            == Err(GreenError::KindMismatch {
+              expected: owner.kind(),
+              actual:   SyntaxKind(9),
+            })
+          && owner
+            .try_replace_with(GreenToken::new(owner.kind(), "y"))
+            .is_ok_and(|edited| edited.to_string() == "yz")
+          && source.text() == "\u{3bb} x\n\u{754c}z"
+      },
+    )
+    .map(drop)
+  }
+
+  #[test]
+  fn mixed_direction_trivia_and_navigation_keep_absolute_offsets() -> Result<(), PredicateFailure<SyntaxNode>> {
+    ensure_that(
+      source_tree(),
+      "consume each trivia piece once without losing its owner or position",
+      |tree| {
+        let Some(owner) = tree.first_non_trivia_token() else { return false };
+        let mut before = owner.leading_trivia();
+        let mut after = owner.trailing_trivia();
+        before
+          .next_back()
+          .is_some_and(|token| token.text_range() == TextRange::new(2.into(), 3.into()) && token.next_token() == Some(owner.clone()))
+          && before
+            .next()
+            .is_some_and(|token| token.prev_token().is_none() && token.tree_top() == *tree)
+          && after
+            .next()
+            .is_some_and(|token| token.text_range() == TextRange::new(4.into(), 5.into()) && token.prev_token() == Some(owner.clone()))
+          && after
+            .next_back()
+            .is_some_and(|token| (token.next_token(), token.parent()) == (tree.last_token(), owner.parent()))
+          && before.len() == 0
+          && after.len() == 0
+      },
+    )
+    .map(drop)
+  }
+
+  #[test]
+  fn skipping_subtrees_retains_leave_events_and_resumes_at_siblings() -> Result<(), PredicateFailure<SyntaxNode>> {
+    let tree = source_tree();
+    let mut walk = tree.preorder_with_tokens();
+    let mut events = Vec::new();
+    while let Some(event) = walk.next() {
+      match event {
+        WalkEvent::Enter(element) if element.kind() == SyntaxKind(2) => {
+          events.push((true, element.kind().0));
+          walk.skip_subtree();
+        }
+        WalkEvent::Enter(element) => events.push((true, element.kind().0)),
+        WalkEvent::Leave(element) => events.push((false, element.kind().0)),
+      }
+    }
+    let mut nodes = tree.preorder();
+    let start = nodes.next();
+    nodes.skip_subtree();
+    ensure_that(tree, "skip children after enter and stop at the selected root", |source| {
+      events
+        == [
+          (true, 0),
+          (true, 1),
+          (false, 1),
+          (true, 2),
+          (false, 2),
+          (true, 5),
+          (false, 5),
+          (false, 0),
+        ]
+        && matches!(start, Some(WalkEvent::Enter(root)) if &root == source)
+        && matches!(nodes.next(), Some(WalkEvent::Leave(root)) if &root == source)
+        && nodes.next().is_none()
+    })
+    .map(drop)
+  }
+}

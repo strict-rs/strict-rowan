@@ -1,185 +1,209 @@
-use hashbrown::hash_map::RawEntryMut;
+//! Intern immutable tokens and small nodes by previously computed child hashes.
+
+use std::hash::Hash as _;
+use std::hash::Hasher as _;
+
+use hashbrown::HashTable;
+use hashbrown::hash_table::Entry;
 use rustc_hash::FxHasher;
-use std::hash::{BuildHasherDefault, Hash, Hasher};
 
-use crate::{
-    green::GreenElementRef, GreenNode, GreenNodeData, GreenToken, GreenTokenData, NodeOrToken,
-    SyntaxKind,
-};
+use crate::GreenElement;
+use crate::GreenElementRef;
+use crate::GreenError;
+use crate::GreenNode;
+use crate::GreenToken;
+use crate::NodeOrToken;
+use crate::SyntaxKind;
 
-use super::element::GreenElement;
-
-type HashMap<K, V> = hashbrown::HashMap<K, V, BuildHasherDefault<FxHasher>>;
-
+/// One cache entry. Rehashing reads the stored key without traversing a subtree.
 #[derive(Debug)]
-struct NoHash<T>(T);
+struct Cached<T> {
+  /// Hash used to select the table bucket.
+  hash:  u64,
+  /// Shared immutable element.
+  value: T,
+}
 
-/// Interner for GreenTokens and GreenNodes
-// XXX: the impl is a bit tricky. As usual when writing interners, we want to
-// store all values in one HashSet.
-//
-// However, hashing trees is fun: hash of the tree is recursively defined. We
-// maintain an invariant -- if the tree is interned, then all of its children
-// are interned as well.
-//
-// That means that computing the hash naively is wasteful -- we just *know*
-// hashes of children, and we can re-use those.
-//
-// So here we use *raw* API of hashbrown and provide the hashes manually,
-// instead of going via a `Hash` impl. Our manual `Hash` and the
-// `#[derive(Hash)]` are actually different! At some point we had a fun bug,
-// where we accidentally mixed the two hashes, which made the cache much less
-// efficient.
-//
-// To fix that, we additionally wrap the data in `NoHash` wrapper, to make sure
-// we don't accidentally use the wrong hash!
+/// Complete a cache lookup without inserting a partially constructed element.
+fn intern<T: Clone>(
+  entry: Entry<'_, Cached<T>>,
+  hash: u64,
+  build: impl FnOnce() -> Result<T, GreenError>,
+) -> Result<(Option<u64>, T), GreenError> {
+  let stored = match entry {
+    Entry::Occupied(existing) => existing,
+    Entry::Vacant(slot) => slot.insert(Cached {
+      hash,
+      value: build()?,
+    }),
+  };
+  Ok((Some(hash), stored.get().value.clone()))
+}
+
+/// The builder can intern a node only when every child was interned.
+pub(super) type Child = (Option<u64>, GreenElement);
+
+/// Reuse green allocations across trees built with the same cache.
 #[derive(Default, Debug)]
 pub struct NodeCache {
-    nodes: HashMap<NoHash<GreenNode>, ()>,
-    tokens: HashMap<NoHash<GreenToken>, ()>,
+  /// Nodes whose children all have known identities.
+  nodes:  HashTable<Cached<GreenNode>>,
+  /// Tokens including their attached trivia.
+  tokens: HashTable<Cached<GreenToken>>,
 }
 
-fn token_hash(token: &GreenTokenData) -> u64 {
-    let mut h = FxHasher::default();
-    token.kind().hash(&mut h);
-    token.text().hash(&mut h);
-    token.leading_trivia().hash(&mut h);
-    token.trailing_trivia().hash(&mut h);
-    h.finish()
+/// Compare both the child variant and the allocation that backs it.
+#[allow(
+  clippy::single_call_fn,
+  reason = "This comparison distinguishes shared allocations from structurally equal children on cache hits."
+)]
+fn same_child(left: GreenElementRef<'_>, right: &GreenElement) -> bool {
+  match (left, right.as_deref()) {
+    (NodeOrToken::Node(node), NodeOrToken::Node(other)) => node.identity() == other.identity(),
+    (NodeOrToken::Token(token), NodeOrToken::Token(other)) => token.identity() == other.identity(),
+    (NodeOrToken::Node(_), NodeOrToken::Token(_)) | (NodeOrToken::Token(_), NodeOrToken::Node(_)) => false,
+  }
 }
 
-fn node_hash(node: &GreenNodeData) -> u64 {
-    let mut h = FxHasher::default();
-    node.kind().hash(&mut h);
-    for child in node.children() {
-        match child {
-            NodeOrToken::Node(it) => node_hash(it),
-            NodeOrToken::Token(it) => token_hash(it),
-        }
-        .hash(&mut h)
-    }
-    h.finish()
-}
-
-fn element_id(elem: GreenElementRef<'_>) -> *const () {
-    match elem {
-        NodeOrToken::Node(it) => it as *const GreenNodeData as *const (),
-        NodeOrToken::Token(it) => it as *const GreenTokenData as *const (),
-    }
+/// Limit interning to small nodes. A hash of zero is a valid key.
+#[allow(
+  clippy::single_call_fn,
+  reason = "The cache key policy decides which complete frames are eligible for interning."
+)]
+fn node_hash(kind: SyntaxKind, children: &[Child]) -> Option<u64> {
+  if children.len() > 3 {
+    return None;
+  }
+  let mut hasher = FxHasher::default();
+  kind.hash(&mut hasher);
+  for &(hash, _) in children {
+    hash?.hash(&mut hasher);
+  }
+  Some(hasher.finish())
 }
 
 impl NodeCache {
-    pub(crate) fn node(
-        &mut self,
-        kind: SyntaxKind,
-        children: &mut Vec<(u64, GreenElement)>,
-        first_child: usize,
-    ) -> (u64, GreenNode) {
-        let build_node = move |children: &mut Vec<(u64, GreenElement)>| {
-            GreenNode::new(kind, children.drain(first_child..).map(|(_, it)| it))
-        };
+  /// Borrow the open frame until a complete node is available.
+  pub(super) fn node(&mut self, kind: SyntaxKind, inputs: &[Child]) -> Result<(Option<u64>, GreenNode), GreenError> {
+    let build = || GreenNode::try_new(kind, inputs.iter().map(|child| child.1.clone()));
+    let Some(hash) = node_hash(kind, inputs) else {
+      return Ok((None, build()?));
+    };
+    self.nodes.try_reserve(1, |cached| cached.hash)?;
+    let entry = self.nodes.entry(
+      hash,
+      |cached| {
+        let node = &cached.value;
+        node.kind() == kind
+          && node.children().len() == inputs.len()
+          && node.children().zip(inputs).all(|(child, other)| same_child(child, &other.1))
+      },
+      |cached| cached.hash,
+    );
+    intern(entry, hash, build)
+  }
 
-        let children_ref = &children[first_child..];
-        if children_ref.len() > 3 {
-            let node = build_node(children);
-            return (0, node);
-        }
+  /// Intern a token without attached trivia.
+  pub(crate) fn token(&mut self, kind: SyntaxKind, text: &str) -> Result<(Option<u64>, GreenToken), GreenError> {
+    self.intern_token(kind, text, Vec::new(), Vec::new())
+  }
 
-        let hash = {
-            let mut h = FxHasher::default();
-            kind.hash(&mut h);
-            for &(hash, _) in children_ref {
-                if hash == 0 {
-                    let node = build_node(children);
-                    return (0, node);
-                }
-                hash.hash(&mut h);
-            }
-            h.finish()
-        };
+  /// Intern trivia before its owner so equivalent lists reuse their leaves.
+  pub(crate) fn token_with_trivia<'a, 'b>(
+    &mut self,
+    kind: SyntaxKind,
+    text: &str,
+    leading: impl IntoIterator<Item = (SyntaxKind, &'a str)>,
+    trailing: impl IntoIterator<Item = (SyntaxKind, &'b str)>,
+  ) -> Result<(Option<u64>, GreenToken), GreenError> {
+    let before = self.trivia(leading)?;
+    let after = self.trivia(trailing)?;
+    self.intern_token(kind, text, before, after)
+  }
 
-        // Green nodes are fully immutable, so it's ok to deduplicate them.
-        // This is the same optimization that Roslyn does
-        // https://github.com/KirillOsenkov/Bliki/wiki/Roslyn-Immutable-Trees
-        //
-        // For example, all `#[inline]` in this file share the same green node!
-        // For `libsyntax/parse/parser.rs`, measurements show that deduping saves
-        // 17% of the memory for green nodes!
-        let entry = self.nodes.raw_entry_mut().from_hash(hash, |node| {
-            node.0.kind() == kind && node.0.children().len() == children_ref.len() && {
-                let lhs = node.0.children();
-                let rhs = children_ref.iter().map(|(_, it)| it.as_deref());
-
-                let lhs = lhs.map(element_id);
-                let rhs = rhs.map(element_id);
-
-                lhs.eq(rhs)
-            }
-        });
-
-        let node = match entry {
-            RawEntryMut::Occupied(entry) => {
-                drop(children.drain(first_child..));
-                entry.key().0.clone()
-            }
-            RawEntryMut::Vacant(entry) => {
-                let node = build_node(children);
-                entry.insert_with_hasher(hash, NoHash(node.clone()), (), |n| node_hash(&n.0));
-                node
-            }
-        };
-
-        (hash, node)
+  /// Reuse plain token storage in each trivia list.
+  fn trivia<'a>(&mut self, pieces: impl IntoIterator<Item = (SyntaxKind, &'a str)>) -> Result<Vec<GreenToken>, GreenError> {
+    let input = pieces.into_iter();
+    let mut trivia = Vec::new();
+    trivia.try_reserve(input.size_hint().0)?;
+    for (kind, text) in input {
+      trivia.try_reserve(1)?;
+      trivia.push(self.token(kind, text)?.1);
     }
+    Ok(trivia)
+  }
 
-    pub(crate) fn token(&mut self, kind: SyntaxKind, text: &str) -> (u64, GreenToken) {
-        self.token_with_green_trivia(kind, text, Vec::new(), Vec::new())
-    }
+  /// Match the exact text, kind, and both trivia lists before sharing a token.
+  fn intern_token(
+    &mut self,
+    kind: SyntaxKind,
+    text: &str,
+    leading: Vec<GreenToken>,
+    trailing: Vec<GreenToken>,
+  ) -> Result<(Option<u64>, GreenToken), GreenError> {
+    let mut hasher = FxHasher::default();
+    (kind, text, &leading, &trailing).hash(&mut hasher);
+    let hash = hasher.finish();
+    self.tokens.try_reserve(1, |cached| cached.hash)?;
+    let entry = self.tokens.entry(
+      hash,
+      |cached| {
+        let token = &cached.value;
+        token.kind() == kind && token.text() == text && token.leading_trivia() == leading && token.trailing_trivia() == trailing
+      },
+      |cached| cached.hash,
+    );
+    intern(entry, hash, || GreenToken::try_with_trivia(kind, text, leading, trailing))
+  }
+}
 
-    pub(crate) fn token_with_trivia<'a, 'b>(
-        &mut self,
-        kind: SyntaxKind,
-        text: &str,
-        leading: impl IntoIterator<Item = (SyntaxKind, &'a str)>,
-        trailing: impl IntoIterator<Item = (SyntaxKind, &'b str)>,
-    ) -> (u64, GreenToken) {
-        let leading = leading.into_iter().map(|(kind, text)| self.token(kind, text).1).collect();
-        let trailing = trailing.into_iter().map(|(kind, text)| self.token(kind, text).1).collect();
-        self.token_with_green_trivia(kind, text, leading, trailing)
-    }
+#[cfg(test)]
+mod tests {
+  use strict_test_support::PredicateFailure;
+  use strict_test_support::ensure_that;
 
-    fn token_with_green_trivia(
-        &mut self,
-        kind: SyntaxKind,
-        text: &str,
-        leading: Vec<GreenToken>,
-        trailing: Vec<GreenToken>,
-    ) -> (u64, GreenToken) {
-        let hash = {
-            let mut h = FxHasher::default();
-            kind.hash(&mut h);
-            text.hash(&mut h);
-            leading.hash(&mut h);
-            trailing.hash(&mut h);
-            h.finish()
-        };
+  use super::NodeCache;
+  use crate::GreenError;
+  use crate::GreenNode;
+  use crate::GreenToken;
+  use crate::SyntaxKind;
 
-        let entry = self.tokens.raw_entry_mut().from_hash(hash, |token| {
-            token.0.kind() == kind
-                && token.0.text() == text
-                && token.0.leading_trivia() == leading
-                && token.0.trailing_trivia() == trailing
-        });
+  /// Keep allocation failures distinct from incorrect interning.
+  #[derive(Debug, thiserror::Error)]
+  enum Failure {
+    /// A cache input or parent could not be built.
+    #[error(transparent)]
+    Green(#[from] GreenError),
+    /// Equal child hashes selected the wrong shared allocation.
+    #[error(transparent)]
+    Intern(#[from] PredicateFailure<[GreenNode; 4]>),
+  }
 
-        let token = match entry {
-            RawEntryMut::Occupied(entry) => entry.key().0.clone(),
-            RawEntryMut::Vacant(entry) => {
-                let token = GreenToken::with_trivia(kind, text, leading, trailing);
-                entry.insert_with_hasher(hash, NoHash(token.clone()), (), |t| token_hash(&t.0));
-                token
-            }
-        };
-
-        (hash, token)
-    }
+  #[test]
+  fn equal_child_hashes_require_matching_variants_and_identities() -> Result<(), Failure> {
+    let mut cache = NodeCache::default();
+    let tag = SyntaxKind(1);
+    let first = GreenToken::try_new(tag, "a")?;
+    let second = GreenToken::try_new(tag, "b")?;
+    let child = GreenNode::try_new(tag, [first.clone().into()])?;
+    let colliding = Some(7);
+    let (_, original) = cache.node(tag, &[(colliding, first.clone().into())])?;
+    let (_, other) = cache.node(tag, &[(colliding, second.into())])?;
+    let (_, branch) = cache.node(tag, &[(colliding, child.into())])?;
+    let (_, repeated) = cache.node(tag, &[(colliding, first.into())])?;
+    ensure_that(
+      [original, other, branch, repeated],
+      "only the same child may reuse the first cache entry",
+      |roots| {
+        let [leaf, different, nested, same] = roots.each_ref();
+        leaf.ptr_eq(same)
+          && !leaf.ptr_eq(different)
+          && !leaf.ptr_eq(nested)
+          && different.to_string() == "b"
+          && nested.children().next().is_some_and(|entry| entry.as_node().is_some())
+      },
+    )
+    .map(drop)
+    .map_err(Failure::from)
+  }
 }

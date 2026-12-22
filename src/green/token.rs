@@ -1,208 +1,298 @@
-use std::{
-    borrow::Borrow,
-    fmt,
-    mem::{self, ManuallyDrop},
-    ops, ptr,
-};
+use std::borrow::Borrow;
+use std::fmt;
+use std::iter;
+use std::ops;
 
 use countme::Count;
+use ecow::EcoString;
+use triomphe::AllocError;
+use triomphe::Arc;
+use triomphe::HeaderSlice;
 
-use crate::{
-    arc::{Arc, HeaderSlice, ThinArc},
-    green::SyntaxKind,
-    TextRange, TextSize,
-};
+use crate::TextRange;
+use crate::TextSize;
+use crate::checked_text_add;
+use crate::green::GreenError;
+use crate::green::SyntaxKind;
+use crate::text_size_from_usize;
 
+/// Keep short spellings inline and allocate long spellings fallibly.
+#[derive(PartialEq, Eq, Hash)]
+enum TokenText {
+  /// Short text inside the token's allocation.
+  Inline(EcoString),
+  /// Shared storage for a longer spelling.
+  Shared(Arc<HeaderSlice<(), str>>),
+}
+
+/// Token contents shared across trees and cursor views.
 #[derive(PartialEq, Eq, Hash)]
 struct GreenTokenHead {
-    kind: SyntaxKind,
-    leading_len: TextSize,
-    trailing_len: TextSize,
-    leading: Box<[GreenToken]>,
-    trailing: Box<[GreenToken]>,
-    _c: Count<GreenToken>,
+  /// Parser-defined token tag.
+  kind:     SyntaxKind,
+  /// Source text excluding trivia.
+  text:     TokenText,
+  /// Text boundaries relative to the first byte of leading trivia.
+  range:    TextRange,
+  /// Full token width, validated at construction.
+  width:    TextSize,
+  /// Trivia before the text in source order.
+  leading:  Box<[GreenToken]>,
+  /// Trivia after the text in source order.
+  trailing: Box<[GreenToken]>,
+  /// Number of live token allocations.
+  _count:   Count<GreenToken>,
 }
 
-type Repr = HeaderSlice<GreenTokenHead, [u8]>;
-type ReprThin = HeaderSlice<GreenTokenHead, [u8; 0]>;
+/// Borrowed token contents. Owning this view shares its text and trivia.
+#[derive(PartialEq, Eq, Hash)]
 #[repr(transparent)]
 pub struct GreenTokenData {
-    data: ReprThin,
-}
-
-impl PartialEq for GreenTokenData {
-    fn eq(&self, other: &Self) -> bool {
-        self.kind() == other.kind()
-            && self.text() == other.text()
-            && self.leading_trivia() == other.leading_trivia()
-            && self.trailing_trivia() == other.trailing_trivia()
-    }
+  /// Shared token contents.
+  payload: Arc<GreenTokenHead>,
 }
 
 /// Leaf node in the immutable tree.
-#[derive(PartialEq, Eq, Hash, Clone)]
+#[derive(PartialEq, Eq, Hash)]
 #[repr(transparent)]
 pub struct GreenToken {
-    ptr: ThinArc<GreenTokenHead, u8>,
+  /// Borrowable view of the token.
+  data: GreenTokenData,
+}
+
+impl Clone for GreenToken {
+  fn clone(&self) -> Self {
+    self.data.to_owned()
+  }
 }
 
 impl ToOwned for GreenTokenData {
-    type Owned = GreenToken;
+  type Owned = GreenToken;
 
-    #[inline]
-    fn to_owned(&self) -> GreenToken {
-        unsafe {
-            let green = GreenToken::from_raw(ptr::NonNull::from(self));
-            let green = ManuallyDrop::new(green);
-            GreenToken::clone(&green)
-        }
+  #[inline]
+  fn to_owned(&self) -> GreenToken {
+    GreenToken {
+      data: Self {
+        payload: Arc::clone(&self.payload),
+      },
     }
+  }
 }
 
 impl Borrow<GreenTokenData> for GreenToken {
-    #[inline]
-    fn borrow(&self) -> &GreenTokenData {
-        &*self
-    }
+  #[inline]
+  fn borrow(&self) -> &GreenTokenData {
+    self
+  }
 }
 
 impl fmt::Debug for GreenTokenData {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("GreenToken")
-            .field("kind", &self.kind())
-            .field("text", &self.text())
-            .field("leading", &self.leading_trivia())
-            .field("trailing", &self.trailing_trivia())
-            .finish()
-    }
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("GreenToken")
+      .field("kind", &self.kind())
+      .field("text", &self.text())
+      .field("leading", &self.leading_trivia())
+      .field("trailing", &self.trailing_trivia())
+      .finish()
+  }
 }
 
 impl fmt::Debug for GreenToken {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let data: &GreenTokenData = &*self;
-        fmt::Debug::fmt(data, f)
-    }
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fmt::Debug::fmt(&self.data, f)
+  }
 }
 
 impl fmt::Display for GreenToken {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let data: &GreenTokenData = &*self;
-        fmt::Display::fmt(data, f)
-    }
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fmt::Display::fmt(&self.data, f)
+  }
 }
 
 impl fmt::Display for GreenTokenData {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for token in self.leading_trivia() {
-            write!(f, "{}", token.text())?;
-        }
-        write!(f, "{}", self.text())?;
-        for token in self.trailing_trivia() {
-            write!(f, "{}", token.text())?;
-        }
-        Ok(())
-    }
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    self.chunks().try_for_each(|piece| f.write_str(piece))
+  }
 }
 
 impl GreenTokenData {
-    /// Kind of this Token.
-    #[inline]
-    pub fn kind(&self) -> SyntaxKind {
-        self.data.header.kind
-    }
+  /// Text in source order, preserving each trivia boundary.
+  #[allow(
+    clippy::single_call_fn,
+    reason = "Node traversal and token display share the ordering of text and both trivia lists."
+  )]
+  pub(crate) fn chunks(&self) -> impl Iterator<Item = &str> {
+    self
+      .leading_trivia()
+      .iter()
+      .map(|piece| piece.text())
+      .chain(iter::once(self.text()))
+      .chain(self.trailing_trivia().iter().map(|piece| piece.text()))
+  }
 
-    /// Text of this Token, excluding its trivia.
-    #[inline]
-    pub fn text(&self) -> &str {
-        unsafe { std::str::from_utf8_unchecked(self.data.slice()) }
-    }
+  /// Kind of this Token.
+  #[inline]
+  #[must_use]
+  pub fn kind(&self) -> SyntaxKind {
+    self.payload.kind
+  }
 
-    /// Returns the length of the text covered by this token, excluding its trivia.
-    #[inline]
-    pub fn text_len(&self) -> TextSize {
-        TextSize::of(self.text())
+  /// Text of this Token, excluding its trivia.
+  #[inline]
+  #[must_use]
+  pub fn text(&self) -> &str {
+    match self.payload.text {
+      TokenText::Inline(ref spelling) => spelling.as_str(),
+      TokenText::Shared(ref spelling) => &spelling.slice,
     }
+  }
 
-    #[inline]
-    pub(crate) fn text_range(&self) -> TextRange {
-        TextRange::at(self.leading_trivia_len(), self.text_len())
-    }
+  /// Returns the length of the text covered by this token, excluding its trivia.
+  #[inline]
+  #[must_use]
+  pub fn text_len(&self) -> TextSize {
+    self.payload.range.len()
+  }
 
-    #[inline]
-    pub fn leading_trivia(&self) -> &[GreenToken] {
-        &self.data.header.leading
-    }
+  /// Token range relative to its leading trivia.
+  #[inline]
+  pub(crate) fn text_range(&self) -> TextRange {
+    self.payload.range
+  }
 
-    #[inline]
-    pub fn trailing_trivia(&self) -> &[GreenToken] {
-        &self.data.header.trailing
-    }
+  /// Borrow the trivia preceding the token text in source order.
+  #[inline]
+  #[must_use]
+  #[allow(
+    clippy::single_call_fn,
+    reason = "The leading cursor iterator borrows this slice while the token owns its storage."
+  )]
+  pub fn leading_trivia(&self) -> &[GreenToken] {
+    &self.payload.leading
+  }
 
-    #[inline]
-    pub(crate) fn leading_trivia_len(&self) -> TextSize {
-        self.data.header.leading_len
-    }
+  /// Borrow the trivia following the token text in source order.
+  #[inline]
+  #[must_use]
+  #[allow(
+    clippy::single_call_fn,
+    reason = "The trailing cursor iterator borrows this slice while the token owns its storage."
+  )]
+  pub fn trailing_trivia(&self) -> &[GreenToken] {
+    &self.payload.trailing
+  }
 
-    #[inline]
-    pub(crate) fn trailing_trivia_len(&self) -> TextSize {
-        self.data.header.trailing_len
-    }
+  /// Width used for the containing node's offsets.
+  #[inline]
+  pub(crate) fn text_len_including_trivia(&self) -> TextSize {
+    self.payload.width
+  }
 
-    #[inline]
-    pub(crate) fn text_len_including_trivia(&self) -> TextSize {
-        self.leading_trivia_len() + self.text_len() + self.trailing_trivia_len()
-    }
+  /// Allocation identity for cursor equality and interning.
+  pub(crate) const fn identity(&self) -> *const () {
+    Arc::as_ptr(&self.payload).cast()
+  }
 }
 
 impl GreenToken {
-    /// Creates new Token.
-    #[inline]
-    pub fn new(kind: SyntaxKind, text: &str) -> GreenToken {
-        Self::with_trivia(kind, text, Vec::new(), Vec::new())
-    }
+  /// Create a token without attached trivia.
+  ///
+  /// # Panics
+  ///
+  /// Panics if the text exceeds the source coordinate space.
+  #[allow(
+    clippy::single_call_fn,
+    reason = "Callers constructing green trees directly can create a plain leaf without a cache."
+  )]
+  #[inline]
+  #[must_use]
+  pub fn new(kind: SyntaxKind, text: &str) -> Self {
+    Self::with_trivia(kind, text, Vec::new(), Vec::new())
+  }
 
-    pub fn with_trivia(
-        kind: SyntaxKind,
-        text: &str,
-        leading: Vec<GreenToken>,
-        trailing: Vec<GreenToken>,
-    ) -> Self {
-        assert!(
-            leading
-                .iter()
-                .chain(&trailing)
-                .all(|it| { it.leading_trivia().is_empty() && it.trailing_trivia().is_empty() }),
-            "trivia tokens cannot themselves carry trivia"
-        );
-        let head = GreenTokenHead {
-            kind,
-            leading_len: leading.iter().map(|it| it.text_len()).sum(),
-            trailing_len: trailing.iter().map(|it| it.text_len()).sum(),
-            leading: leading.into_boxed_slice(),
-            trailing: trailing.into_boxed_slice(),
-            _c: Count::new(),
-        };
-        let ptr = ThinArc::from_header_and_iter(head, text.bytes());
-        GreenToken { ptr }
-    }
+  /// Construct a plain token with checked length and storage.
+  ///
+  /// # Errors
+  ///
+  /// Reports unrepresentable text or a failed token allocation.
+  pub fn try_new(kind: SyntaxKind, text: &str) -> Result<Self, GreenError> {
+    Self::try_with_trivia(kind, text, Vec::new(), Vec::new())
+  }
 
-    #[inline]
-    pub(crate) unsafe fn from_raw(ptr: ptr::NonNull<GreenTokenData>) -> GreenToken {
-        let arc = Arc::from_raw(&ptr.as_ref().data as *const ReprThin);
-        let arc = mem::transmute::<Arc<ReprThin>, ThinArc<GreenTokenHead, u8>>(arc);
-        GreenToken { ptr: arc }
+  /// Construct a token with leading and trailing trivia in source order.
+  ///
+  /// # Panics
+  ///
+  /// Panics on nested trivia or an unrepresentable token width.
+  #[must_use]
+  #[allow(
+    clippy::single_call_fn,
+    reason = "Callers can construct a token directly with already allocated trivia instead of using a builder."
+  )]
+  #[allow(
+    clippy::panic,
+    reason = "Upstream requires a flat token with a representable source width and returns it directly."
+  )]
+  pub fn with_trivia(kind: SyntaxKind, text: &str, leading: Vec<Self>, trailing: Vec<Self>) -> Self {
+    Self::try_with_trivia(kind, text, leading, trailing).unwrap_or_else(|error| panic!("{error}"))
+  }
+
+  /// Check the width of a token and its trivia before allocating the shared payload.
+  ///
+  /// # Errors
+  ///
+  /// Rejects nested trivia and byte offsets outside the source coordinate space.
+  pub fn try_with_trivia(kind: SyntaxKind, text: &str, leading: Vec<Self>, trailing: Vec<Self>) -> Result<Self, GreenError> {
+    if let Some(index) = leading
+      .iter()
+      .chain(&trailing)
+      .position(|token| !token.leading_trivia().is_empty() || !token.trailing_trivia().is_empty())
+    {
+      return Err(GreenError::NestedTrivia {
+        index,
+      });
     }
+    let len = text_size_from_usize(text.len())?;
+    let start = leading
+      .iter()
+      .map(|token| token.text_len())
+      .try_fold(TextSize::default(), checked_text_add)?;
+    let end = checked_text_add(start, len)?;
+    let width = trailing.iter().map(|token| token.text_len()).try_fold(end, checked_text_add)?;
+    let spelling = EcoString::try_inline(text)
+      .map_or_else(
+        || Arc::try_from_header_and_str((), text).map(TokenText::Shared),
+        |inline| Ok(TokenText::Inline(inline)),
+      )
+      .map_err(|AllocError| GreenError::AllocationFailed)?;
+    let head = GreenTokenHead {
+      kind,
+      text: spelling,
+      range: TextRange::new(start, end),
+      width,
+      leading: leading.into_boxed_slice(),
+      trailing: trailing.into_boxed_slice(),
+      _count: Count::new(),
+    };
+    Ok(Self {
+      data: GreenTokenData {
+        payload: Arc::try_new(head).map_err(|AllocError| GreenError::AllocationFailed)?,
+      },
+    })
+  }
+
+  /// Check whether two handles share the same token allocation.
+  #[must_use]
+  pub fn ptr_eq(&self, other: &Self) -> bool {
+    Arc::ptr_eq(&self.data.payload, &other.data.payload)
+  }
 }
 
 impl ops::Deref for GreenToken {
-    type Target = GreenTokenData;
+  type Target = GreenTokenData;
 
-    #[inline]
-    fn deref(&self) -> &GreenTokenData {
-        unsafe {
-            let repr: &Repr = &self.ptr;
-            let repr: &ReprThin = &*(repr as *const Repr as *const ReprThin);
-            mem::transmute::<&ReprThin, &GreenTokenData>(repr)
-        }
-    }
+  #[inline]
+  fn deref(&self) -> &GreenTokenData {
+    &self.data
+  }
 }

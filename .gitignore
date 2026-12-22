@@ -1,5 +1,51 @@
+.local*
+# Cargo.lock
+target
+.vscode/settings.json
+yarn-error.log
+
+# Python
+__pycache__/
+*venv/
+dist/
+wheels/
+
+# Cargo / rust
 /target/
+**/target/
 **/*.rs.bk
-.vscode/*
-*.log
+**/*.rmeta
+
+# Coverage reports (written by `template coverage`)
+cov/
+/report/
+
+# Code metrics (written by `template cq`)
+/metrics/
+
+# Mutation testing output (written by `template mutants`)
+/mutants.out/
+/mutants.out.old/
+
+# Rustfmt backup
+**/*.bk
+
+# Track the product and runner lockfiles separately.
 Cargo.lock
+
+# Editor / IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Env overrides
+.envrc
+.direnv/
+!/Cargo.lock
+!/stask/Cargo.lock
+/stask/target/

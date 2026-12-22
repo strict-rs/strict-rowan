@@ -13,140 +13,281 @@
 //!     - "+" Token(Add)
 //!     - "4" Token(Number)
 
-use rowan::{GreenNodeBuilder, NodeOrToken};
+use std::io;
+use std::io::Write;
 use std::iter::Peekable;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[allow(non_camel_case_types)]
-#[repr(u16)]
-enum SyntaxKind {
-    WHITESPACE = 0,
+use rowan::GreenNodeBuilder;
+use rowan::NodeOrToken;
+use rowan::WalkEvent;
+use thiserror::Error;
 
-    ADD,
-    SUB,
-    MUL,
-    DIV,
-
-    NUMBER,
-    ERROR,
-    OPERATION,
-    ROOT,
-}
-use SyntaxKind::*;
-
-impl From<SyntaxKind> for rowan::SyntaxKind {
-    fn from(kind: SyntaxKind) -> Self {
-        Self(kind as u16)
-    }
+/// Failure to build or print the example tree.
+#[derive(Debug, Error)]
+enum ExampleError {
+  /// The rendered tree could not be written.
+  #[error(transparent)]
+  Io(#[from] io::Error),
+  /// The tree is nested too deeply to indent.
+  #[error("syntax-tree indentation overflow")]
+  IndentationOverflow,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-enum Lang {}
-impl rowan::Language for Lang {
-    type Kind = SyntaxKind;
-    fn kind_from_raw(raw: rowan::SyntaxKind) -> Self::Kind {
-        assert!(raw.0 <= ROOT as u16);
-        unsafe { std::mem::transmute::<u16, SyntaxKind>(raw.0) }
-    }
-    fn kind_to_raw(kind: Self::Kind) -> rowan::SyntaxKind {
-        kind.into()
-    }
-}
+#[path = "support/language.rs"]
+mod language_support;
 
+language_support::define_language!(Lang, SyntaxKind, Error, [
+  Whitespace, Add, Sub, Mul, Div, Number, Error, Operation, Root,
+]);
+
+/// Syntax node of the arithmetic language.
 type SyntaxNode = rowan::SyntaxNode<Lang>;
-#[allow(unused)]
-type SyntaxToken = rowan::SyntaxToken<Lang>;
-#[allow(unused)]
-type SyntaxElement = rowan::NodeOrToken<SyntaxNode, SyntaxToken>;
 
+/// Precedence-climbing parser over lexed tokens.
 struct Parser<I: Iterator<Item = (SyntaxKind, String)>> {
-    builder: GreenNodeBuilder<'static>,
-    iter: Peekable<I>,
+  /// In-progress green tree.
+  builder: GreenNodeBuilder<'static>,
+  /// Remaining tokens in source order.
+  iter:    Peekable<I>,
 }
+
 impl<I: Iterator<Item = (SyntaxKind, String)>> Parser<I> {
-    fn peek(&mut self) -> Option<SyntaxKind> {
-        while self.iter.peek().map(|&(t, _)| t == WHITESPACE).unwrap_or(false) {
-            self.bump();
-        }
-        self.iter.peek().map(|&(t, _)| t)
+  /// Consume whitespace and return the next significant kind.
+  fn peek(&mut self) -> Option<SyntaxKind> {
+    while self.iter.peek().is_some_and(|&(kind, _)| kind == SyntaxKind::Whitespace) {
+      self.bump();
     }
-    fn bump(&mut self) {
-        if let Some((token, string)) = self.iter.next() {
-            self.builder.token(token.into(), string.as_str());
-        }
+    self.iter.peek().map(|&(kind, _)| kind)
+  }
+
+  /// Move one token into the tree.
+  fn bump(&mut self) {
+    if let Some((token, string)) = self.iter.next() {
+      self.builder.token(token.into(), string.as_str());
     }
-    fn parse_val(&mut self) {
-        match self.peek() {
-            Some(NUMBER) => self.bump(),
-            _ => {
-                self.builder.start_node(ERROR.into());
-                self.bump();
-                self.builder.finish_node();
-            }
-        }
-    }
-    fn handle_operation(&mut self, tokens: &[SyntaxKind], next: fn(&mut Self)) {
-        let checkpoint = self.builder.checkpoint();
-        next(self);
-        while self.peek().map(|t| tokens.contains(&t)).unwrap_or(false) {
-            self.builder.start_node_at(checkpoint, OPERATION.into());
-            self.bump();
-            next(self);
-            self.builder.finish_node();
-        }
-    }
-    fn parse_mul(&mut self) {
-        self.handle_operation(&[MUL, DIV], Self::parse_val)
-    }
-    fn parse_add(&mut self) {
-        self.handle_operation(&[ADD, SUB], Self::parse_mul)
-    }
-    fn parse(mut self) -> SyntaxNode {
-        self.builder.start_node(ROOT.into());
-        self.parse_add();
+  }
+
+  /// Parse a number, wrapping any other token in an error node.
+  #[allow(
+    clippy::single_call_fn,
+    reason = "This function parses one operand and recovers from unexpected tokens."
+  )]
+  fn parse_val(&mut self) {
+    match self.peek() {
+      Some(SyntaxKind::Number) => self.bump(),
+      Some(_) => {
+        self.builder.start_node(SyntaxKind::Error.into());
+        self.bump();
         self.builder.finish_node();
-
-        SyntaxNode::new_root(self.builder.finish())
+      }
+      None => {}
     }
+  }
+
+  /// Parse a left-associative chain of `tokens` whose operands come from `next`.
+  fn handle_operation(&mut self, tokens: &[SyntaxKind], next: fn(&mut Self)) {
+    let checkpoint = self.builder.checkpoint();
+    next(self);
+    while self.peek().is_some_and(|kind| tokens.contains(&kind)) {
+      self.builder.start_node_at(checkpoint, SyntaxKind::Operation.into());
+      self.bump();
+      next(self);
+      self.builder.finish_node();
+    }
+  }
+
+  /// Parse multiplication and division.
+  #[allow(
+    clippy::single_call_fn,
+    reason = "This function parses the multiplication level of the grammar."
+  )]
+  fn parse_mul(&mut self) {
+    self.handle_operation(&[SyntaxKind::Mul, SyntaxKind::Div], Self::parse_val);
+  }
+
+  /// Parse addition and subtraction.
+  fn parse_add(&mut self) {
+    self.handle_operation(&[SyntaxKind::Add, SyntaxKind::Sub], Self::parse_mul);
+  }
+
+  /// Parse the complete input into a root node.
+  fn parse(mut self) -> SyntaxNode {
+    self.builder.start_node(SyntaxKind::Root.into());
+    self.parse_add();
+    self.builder.finish_node();
+    SyntaxNode::new_root(self.builder.finish())
+  }
 }
 
-fn print(indent: usize, element: SyntaxElement) {
-    let kind: SyntaxKind = element.kind().into();
-    print!("{:indent$}", "", indent = indent);
-    match element {
-        NodeOrToken::Node(node) => {
-            println!("- {:?}", kind);
-            for child in node.children_with_tokens() {
-                print(indent + 2, child);
-            }
-        }
-
-        NodeOrToken::Token(token) => println!("- {:?} {:?}", token.text(), kind),
-    }
+/// Build a syntax tree from lexed tokens.
+#[allow(
+  clippy::single_call_fn,
+  reason = "This function parses any list of tokens. The tests pass in empty and invalid input."
+)]
+fn parse_tokens(tokens: impl IntoIterator<Item = (SyntaxKind, String)>) -> SyntaxNode {
+  Parser {
+    builder: GreenNodeBuilder::new(),
+    iter:    tokens.into_iter().peekable(),
+  }
+  .parse()
 }
 
-fn main() {
-    let ast = Parser {
-        builder: GreenNodeBuilder::new(),
-        iter: vec![
-            // 1 + 2 * 3 + 4
-            (NUMBER, "1".into()),
-            (WHITESPACE, " ".into()),
-            (ADD, "+".into()),
-            (WHITESPACE, " ".into()),
-            (NUMBER, "2".into()),
-            (WHITESPACE, " ".into()),
-            (MUL, "*".into()),
-            (WHITESPACE, " ".into()),
-            (NUMBER, "3".into()),
-            (WHITESPACE, " ".into()),
-            (ADD, "+".into()),
-            (WHITESPACE, " ".into()),
-            (NUMBER, "4".into()),
-        ]
-        .into_iter()
-        .peekable(),
+/// Return the tokens of the expression shown in the module documentation.
+#[allow(
+  clippy::single_call_fn,
+  reason = "This function returns the input shown in the module documentation. A test parses the same input."
+)]
+fn documented_tokens() -> Vec<(SyntaxKind, String)> {
+  [
+    (SyntaxKind::Number, "1"),
+    (SyntaxKind::Whitespace, " "),
+    (SyntaxKind::Add, "+"),
+    (SyntaxKind::Whitespace, " "),
+    (SyntaxKind::Number, "2"),
+    (SyntaxKind::Whitespace, " "),
+    (SyntaxKind::Mul, "*"),
+    (SyntaxKind::Whitespace, " "),
+    (SyntaxKind::Number, "3"),
+    (SyntaxKind::Whitespace, " "),
+    (SyntaxKind::Add, "+"),
+    (SyntaxKind::Whitespace, " "),
+    (SyntaxKind::Number, "4"),
+  ]
+  .into_iter()
+  .map(|(kind, text)| (kind, text.to_owned()))
+  .collect()
+}
+
+/// Render a tree with one indented line per node or token.
+#[allow(
+  clippy::single_call_fn,
+  reason = "This function writes the tree to any output. A test writes it to a buffer."
+)]
+fn write_tree(output: &mut impl Write, tree: &SyntaxNode) -> Result<(), ExampleError> {
+  let mut indent = 0_usize;
+  for event in tree.preorder_with_tokens() {
+    let WalkEvent::Enter(current) = event else {
+      indent = indent.saturating_sub(2);
+      continue;
+    };
+    write!(output, "{:indent$}", "", indent = indent)?;
+    match current {
+      NodeOrToken::Node(node) => writeln!(output, "- {}", node.kind())?,
+      NodeOrToken::Token(token) => writeln!(output, "- \"{}\" {}", token.text().escape_debug(), token.kind())?,
     }
-    .parse();
-    print(0, ast.into());
+    indent = indent.checked_add(2).ok_or(ExampleError::IndentationOverflow)?;
+  }
+  Ok(())
+}
+
+fn main() -> Result<(), ExampleError> {
+  let ast = parse_tokens(documented_tokens());
+  let stdout = io::stdout();
+  let mut output = stdout.lock();
+  write_tree(&mut output, &ast)
+}
+
+#[cfg(test)]
+mod tests {
+  super::language_support::parser_tests!(Lang, SyntaxKind,
+    /// Native example assertion or fixture failure.
+    #[error(transparent)]
+    Example(#[from] ResultFailure<super::ExampleError>),
+    /// Native utf8 assertion or fixture failure.
+    #[error(transparent)]
+    Utf8(#[from] ResultFailure<std::string::FromUtf8Error>),
+  );
+
+  use rowan::NodeOrToken;
+  use strict_test_support::ResultFailure;
+  use strict_test_support::ensure_eq;
+  use strict_test_support::ensure_ok;
+  use strict_test_support::ensure_some;
+
+  use super::Lang;
+  use super::SyntaxKind;
+  use super::documented_tokens;
+  use super::parse_tokens;
+  use super::write_tree;
+
+  #[test]
+  fn parser_preserves_precedence_lossless_text_and_rendered_tree() -> Result<(), TestError> {
+    let root = parse_tokens(documented_tokens());
+    ensure_eq(
+      root.to_string(),
+      "1 + 2 * 3 + 4".to_owned(),
+      "the parsed tree must retain every source token",
+    )
+    .map(drop)?;
+
+    let mut rendered = Vec::new();
+    ensure_ok(write_tree(&mut rendered, &root), "the syntax tree must render")?;
+    let rendered = ensure_ok(String::from_utf8(rendered), "the rendered syntax tree must be UTF-8")?;
+    let expected = concat!(
+      "- Root\n", "  - Operation\n", "    - Operation\n", "      - \"1\" Number\n", "      - \" \" Whitespace\n", "      - \"+\" Add\n",
+      "      - Operation\n", "        - \" \" Whitespace\n", "        - \"2\" Number\n", "        - \" \" Whitespace\n",
+      "        - \"*\" Mul\n", "        - \" \" Whitespace\n", "        - \"3\" Number\n", "      - \" \" Whitespace\n",
+      "    - \"+\" Add\n", "    - \" \" Whitespace\n", "    - \"4\" Number\n",
+    );
+    ensure_eq(
+      rendered.to_owned(),
+      expected.to_owned(),
+      "the documented syntax tree rendering must remain exact",
+    )
+    .map(drop)?;
+
+    let final_addition = ensure_some(root.children().next(), "the root must contain the final addition")?;
+    ensure_eq(
+      final_addition.kind(),
+      SyntaxKind::Operation,
+      "the final addition must be the root operation",
+    )
+    .map(drop)?;
+    let left_addition = ensure_some(
+      final_addition.children().next(),
+      "the final addition must contain its left-hand addition",
+    )?;
+    ensure_eq(
+      left_addition.kind(),
+      SyntaxKind::Operation,
+      "the left-hand addition must remain nested under the final addition",
+    )
+    .map(drop)?;
+    let multiplication = ensure_some(
+      left_addition.children().next(),
+      "the left-hand addition must contain its multiplication operand",
+    )?;
+    ensure_eq(
+      multiplication.kind(),
+      SyntaxKind::Operation,
+      "multiplication must remain nested inside the left-hand addition",
+    )
+    .map(drop)
+    .map_err(TestError::from)
+  }
+
+  #[test]
+  fn parser_wraps_unexpected_values_without_losing_text() -> Result<(), TestError> {
+    let root = parse_tokens([(SyntaxKind::Add, "+".to_owned())]);
+    ensure_eq(root.to_string(), "+".to_owned(), "an unexpected value token must remain lossless").map(drop)?;
+    let error = ensure_some(root.children().next(), "an unexpected value must produce an error node")?;
+    ensure_eq(error.kind(), SyntaxKind::Error, "the recovery node must have Error kind").map(drop)?;
+    let token = ensure_some(
+      error.children_with_tokens().next().and_then(NodeOrToken::into_token),
+      "the error node must retain the unexpected token",
+    )?;
+    ensure_eq(token.kind(), SyntaxKind::Add, "the retained token must preserve its Add kind").map(drop)?;
+    ensure_eq(token.text().to_owned(), "+".to_owned(), "the retained token text must remain exact").map(drop)?;
+
+    let empty = parse_tokens(std::iter::empty());
+    ensure_eq(empty.kind(), SyntaxKind::Root, "empty input must still produce a Root node").map(drop)?;
+    ensure_eq(empty.to_string(), String::new(), "empty input must have empty text").map(drop)?;
+    ensure_eq(
+      empty.children_with_tokens().count(),
+      0,
+      "empty input must not synthesize an error child",
+    )
+    .map(drop)
+    .map_err(TestError::from)
+  }
 }

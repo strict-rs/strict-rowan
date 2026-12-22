@@ -1,0 +1,42 @@
+# Cargo-deny checks published third-party licenses and admits the two configured indexes.
+# Private packages are unpublished or restricted to the strict registry.
+[graph]
+all-features        = true
+no-default-features = true
+
+[licenses]
+confidence-threshold = 0.9
+private = { ignore = true, registries = ["strict"] }
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Unicode-3.0",
+  "Unicode-DFS-2016",
+  "Zlib",
+  "CC0-1.0",
+  "MPL-2.0",
+]
+
+[bans]
+multiple-versions          = "warn"
+wildcards                  = "deny"
+highlight                  = "all"
+workspace-default-features = "allow"
+external-default-features  = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = [
+  "https://cargo.snoogans.dev/api/v1/crates/",
+  "https://github.com/rust-lang/crates.io-index",
+]
+allow-git = []
+
+[advisories]
+yanked = "deny"
+ignore = []
